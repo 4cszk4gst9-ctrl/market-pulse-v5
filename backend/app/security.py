@@ -361,7 +361,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         # Health check bypasses rate limiting and PIN gate for Cloud Run probes
         if path == "/healthz":
             response = await call_next(request)
-            self._apply_headers(response)
+            self._apply_headers(response, is_production=self.settings.is_production)
             return response
 
         # Per-IP rate limit on API routes
@@ -375,7 +375,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                     media_type="application/json",
                     headers={"Retry-After": str(retry_after)},
                 )
-                self._apply_headers(resp)
+                self._apply_headers(resp, is_production=self.settings.is_production)
                 return resp
 
             # Optional PIN gate protects all /api/* except /api/auth/* and /api/internal/warm (token/localhost gated)
@@ -386,17 +386,19 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                         status_code=401,
                         media_type="application/json",
                     )
-                    self._apply_headers(resp)
+                    self._apply_headers(resp, is_production=self.settings.is_production)
                     return resp
 
         response = await call_next(request)
-        self._apply_headers(response)
+        self._apply_headers(response, is_production=self.settings.is_production)
         return response
 
     @staticmethod
-    def _apply_headers(response: Response) -> None:
+    def _apply_headers(response: Response, *, is_production: bool = False) -> None:
         response.headers.setdefault("Content-Security-Policy", STRICT_CSP)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        if is_production:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")

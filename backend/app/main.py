@@ -49,7 +49,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # avoid logging provider q
 
 
 class PinLoginRequest(BaseModel):
-    pin: str
+    pin: str = Field(..., min_length=1, max_length=64)
 
 
 class ScenarioRequest(BaseModel):
@@ -199,7 +199,7 @@ def create_app(
                 raise HTTPException(status_code=403, detail="Invalid or missing X-Warm-Token.")
         else:
             ip = get_client_ip(request, cfg.trusted_proxy_header)
-            if ip not in ("128.2.0.1", "::1", "localhost", "testclient"):
+            if ip not in ("127.0.0.1", "::1", "localhost", "testclient"):
                 raise HTTPException(status_code=403, detail="Warm endpoint restricted to localhost unless WARM_TOKEN is set.")
 
         results = await asyncio.gather(
