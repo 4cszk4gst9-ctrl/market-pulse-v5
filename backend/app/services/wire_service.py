@@ -112,6 +112,8 @@ class WireService:
                         "publisher": r.get("publisher") or "Federal Reserve",
                         "published_at": r.get("published_at"),
                         "category": "fed",
+                        "disclosure_tier": "primary_disclosure",
+                        "quality_rank": 1,
                         "tickers": [],
                         "form": None,
                         "source": r.get("source") or "fed_rss",
@@ -127,6 +129,8 @@ class WireService:
                         "publisher": r.get("publisher") or "Finnhub",
                         "published_at": r.get("published_at"),
                         "category": "markets",
+                        "disclosure_tier": "financial_journalism",
+                        "quality_rank": 2,
                         "tickers": [],
                         "form": None,
                         "source": "finnhub",
@@ -143,6 +147,8 @@ class WireService:
                             "publisher": r.get("publisher") or "Yahoo Finance",
                             "published_at": r.get("published_at"),
                             "category": "markets",
+                            "disclosure_tier": "financial_journalism",
+                            "quality_rank": 2,
                             "tickers": [tag_sym],
                             "form": None,
                             "source": r.get("source") or "yahoo_rss",
@@ -166,13 +172,16 @@ class WireService:
                             "publisher": "SEC EDGAR",
                             "published_at": pub_iso,
                             "category": "sec",
+                            "disclosure_tier": "primary_disclosure",
+                            "quality_rank": 1,
                             "tickers": [sym] if sym else [],
                             "form": f["form"],
                             "source": "sec_edgar",
                         }
                     )
 
-            combined.sort(key=lambda x: x.get("published_at") or "", reverse=True)
+            # Sort reverse-chronologically, prioritizing primary disclosures on same timestamp
+            combined.sort(key=lambda x: (x.get("published_at") or "", -(x.get("quality_rank") or 2)), reverse=True)
             return {
                 "generated_at": datetime.now(timezone.utc).isoformat(),
                 "items": combined[:60],

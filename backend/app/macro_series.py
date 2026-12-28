@@ -1,4 +1,4 @@
-"""Curated Federal Reserve (FRED) macro series registry and alias/ID resolver."""
+"""Curated Federal Reserve (FRED) 8-domain macro series registry and alias/ID resolver."""
 
 from __future__ import annotations
 
@@ -10,6 +10,17 @@ from fastapi import HTTPException
 
 FRED_ID_RE = re.compile(r"^[A-Z0-9_]{1,25}$")
 
+MACRO_DOMAINS: tuple[str, ...] = (
+    "Monetary Policy",
+    "Inflation",
+    "Labor Markets",
+    "Economic Growth",
+    "Government Finances",
+    "Financial Conditions",
+    "Credit Markets",
+    "Global Macro",
+)
+
 
 @dataclass(frozen=True)
 class MacroSeriesDef:
@@ -17,12 +28,12 @@ class MacroSeriesDef:
     fred_id: str            # e.g. "CPIAUCSL" or "DGS10"
     name: str
     short_name: str
-    category: str           # "Rates & Policy" | "Inflation" | "Labor & Growth" | "Liquidity & Credit"
+    category: str           # One of MACRO_DOMAINS
     default_units: str      # "lin" | "chg" | "pch" | "pc1"
-    display_unit: str       # "%" | "bps" | "K" | "$T"
+    display_unit: str       # "%" | "bps" | "K" | "$T" | "index"
     frequency: str          # "daily" | "weekly" | "monthly" | "quarterly"
     description: str
-    scale_divisor: float = 1.0  # e.g., WALCL in millions -> divide by 1_000_000 for $T
+    scale_divisor: float = 1.0
 
     @property
     def compare_spec(self) -> str:
@@ -30,13 +41,13 @@ class MacroSeriesDef:
 
 
 FRED_SERIES: dict[str, MacroSeriesDef] = {
-    # Rates & Policy
+    # --- 1. Monetary Policy ---
     "FEDFUNDS": MacroSeriesDef(
         alias="FEDFUNDS",
         fred_id="FEDFUNDS",
         name="Effective Federal Funds Rate",
         short_name="Fed Funds",
-        category="Rates & Policy",
+        category="Monetary Policy",
         default_units="lin",
         display_unit="%",
         frequency="monthly",
@@ -47,7 +58,7 @@ FRED_SERIES: dict[str, MacroSeriesDef] = {
         fred_id="SOFR",
         name="Secured Overnight Financing Rate",
         short_name="SOFR",
-        category="Rates & Policy",
+        category="Monetary Policy",
         default_units="lin",
         display_unit="%",
         frequency="daily",
@@ -58,7 +69,7 @@ FRED_SERIES: dict[str, MacroSeriesDef] = {
         fred_id="DGS2",
         name="US 2-Year Treasury Yield",
         short_name="US 2Y",
-        category="Rates & Policy",
+        category="Monetary Policy",
         default_units="lin",
         display_unit="%",
         frequency="daily",
@@ -69,7 +80,7 @@ FRED_SERIES: dict[str, MacroSeriesDef] = {
         fred_id="DGS10",
         name="US 10-Year Treasury Yield",
         short_name="US 10Y",
-        category="Rates & Policy",
+        category="Monetary Policy",
         default_units="lin",
         display_unit="%",
         frequency="daily",
@@ -80,13 +91,25 @@ FRED_SERIES: dict[str, MacroSeriesDef] = {
         fred_id="T10Y2Y",
         name="10Y minus 2Y Treasury Spread",
         short_name="2s10s Spread",
-        category="Rates & Policy",
+        category="Monetary Policy",
         default_units="lin",
         display_unit="%",
         frequency="daily",
         description="10-Year minus 2-Year Treasury constant maturity yield spread.",
     ),
-    # Inflation
+    "WALCL": MacroSeriesDef(
+        alias="WALCL",
+        fred_id="WALCL",
+        name="Federal Reserve Total Assets",
+        short_name="Fed Balance Sheet",
+        category="Monetary Policy",
+        default_units="lin",
+        display_unit="$T",
+        frequency="weekly",
+        description="Total assets held on the Federal Reserve balance sheet (trillions USD).",
+        scale_divisor=1_000_000.0,
+    ),
+    # --- 2. Inflation ---
     "CPI_YOY": MacroSeriesDef(
         alias="CPI_YOY",
         fred_id="CPIAUCSL",
@@ -120,63 +143,180 @@ FRED_SERIES: dict[str, MacroSeriesDef] = {
         frequency="daily",
         description="Market-implied 10-year expected inflation from TIPS vs. nominal Treasuries.",
     ),
-    # Labor & Growth
+    "REAL_10Y": MacroSeriesDef(
+        alias="REAL_10Y",
+        fred_id="DFII10",
+        name="10-Year TIPS Real Yield",
+        short_name="10Y Real Yield",
+        category="Inflation",
+        default_units="lin",
+        display_unit="%",
+        frequency="daily",
+        description="Inflation-indexed 10-Year U.S. Treasury constant maturity yield.",
+    ),
+    # --- 3. Labor Markets ---
     "UNRATE": MacroSeriesDef(
         alias="UNRATE",
         fred_id="UNRATE",
         name="US Unemployment Rate",
         short_name="Unemployment",
-        category="Labor & Growth",
+        category="Labor Markets",
         default_units="lin",
         display_unit="%",
         frequency="monthly",
         description="Civilian unemployment rate (U-3, seasonally adjusted).",
-    ),
-    "GDP_YOY": MacroSeriesDef(
-        alias="GDP_YOY",
-        fred_id="GDPC1",
-        name="Real GDP Growth (YoY %)",
-        short_name="Real GDP YoY",
-        category="Labor & Growth",
-        default_units="pc1",
-        display_unit="%",
-        frequency="quarterly",
-        description="Real Gross Domestic Product, percent change from a year ago.",
     ),
     "PAYEMS": MacroSeriesDef(
         alias="PAYEMS",
         fred_id="PAYEMS",
         name="Nonfarm Payrolls (MoM Change)",
         short_name="Payrolls MoM",
-        category="Labor & Growth",
+        category="Labor Markets",
         default_units="chg",
         display_unit="K",
         frequency="monthly",
         description="Monthly change in total U.S. nonfarm payrolls (thousands).",
     ),
-    # Liquidity & Credit
+    "ICSA": MacroSeriesDef(
+        alias="ICSA",
+        fred_id="ICSA",
+        name="Initial Jobless Claims",
+        short_name="Jobless Claims",
+        category="Labor Markets",
+        default_units="lin",
+        display_unit="K",
+        frequency="weekly",
+        description="Weekly seasonally adjusted initial unemployment insurance claims (thousands).",
+        scale_divisor=1_000.0,
+    ),
+    # --- 4. Economic Growth ---
+    "GDP_YOY": MacroSeriesDef(
+        alias="GDP_YOY",
+        fred_id="GDPC1",
+        name="Real GDP Growth (YoY %)",
+        short_name="Real GDP YoY",
+        category="Economic Growth",
+        default_units="pc1",
+        display_unit="%",
+        frequency="quarterly",
+        description="Real Gross Domestic Product, percent change from a year ago.",
+    ),
+    "PCE_YOY": MacroSeriesDef(
+        alias="PCE_YOY",
+        fred_id="PCEC96",
+        name="Real Consumer Spending (YoY %)",
+        short_name="Real PCE YoY",
+        category="Economic Growth",
+        default_units="pc1",
+        display_unit="%",
+        frequency="monthly",
+        description="Real Personal Consumption Expenditures, 12-month percent change.",
+    ),
+    # --- 5. Government Finances ---
+    "GFDEBTN": MacroSeriesDef(
+        alias="GFDEBTN",
+        fred_id="GFDEBTN",
+        name="Federal Total Public Debt",
+        short_name="Total Public Debt",
+        category="Government Finances",
+        default_units="lin",
+        display_unit="$T",
+        frequency="quarterly",
+        description="Gross federal debt including intragovernmental holdings (trillions USD).",
+        scale_divisor=1_000_000.0,
+    ),
+    "FYGFDPUN": MacroSeriesDef(
+        alias="FYGFDPUN",
+        fred_id="FYGFDPUN",
+        name="Federal Debt Held by the Public",
+        short_name="Debt Held by Public",
+        category="Government Finances",
+        default_units="lin",
+        display_unit="$T",
+        frequency="quarterly",
+        description="Marketable and non-marketable federal debt held outside government trust funds ($T).",
+        scale_divisor=1_000_000.0,
+    ),
+    "INTEREST_EXP": MacroSeriesDef(
+        alias="INTEREST_EXP",
+        fred_id="A091RC1Q027SBEA",
+        name="Federal Interest Payments (Annualized)",
+        short_name="Net Interest",
+        category="Government Finances",
+        default_units="lin",
+        display_unit="$T",
+        frequency="quarterly",
+        description="Federal government current interest expenditures at seasonally adjusted annual rate ($T).",
+        scale_divisor=1_000.0,
+    ),
+    # --- 6. Financial Conditions ---
+    "NFCI": MacroSeriesDef(
+        alias="NFCI",
+        fred_id="NFCI",
+        name="Chicago Fed National Financial Conditions Index",
+        short_name="Chicago Fed NFCI",
+        category="Financial Conditions",
+        default_units="lin",
+        display_unit="index",
+        frequency="weekly",
+        description="Positive values indicate tighter-than-average financial conditions; negative = looser.",
+    ),
+    "VIXCLS": MacroSeriesDef(
+        alias="VIXCLS",
+        fred_id="VIXCLS",
+        name="CBOE Volatility Index (FRED Close)",
+        short_name="VIX Close",
+        category="Financial Conditions",
+        default_units="lin",
+        display_unit="index",
+        frequency="daily",
+        description="Market expectation of 30-day forward S&P 500 volatility.",
+    ),
+    # --- 7. Credit Markets ---
     "HY_OAS": MacroSeriesDef(
         alias="HY_OAS",
         fred_id="BAMLH0A0HYM2",
         name="ICE BofA US High Yield OAS",
         short_name="HY Credit OAS",
-        category="Liquidity & Credit",
+        category="Credit Markets",
         default_units="lin",
         display_unit="%",
         frequency="daily",
         description="US High-Yield corporate option-adjusted credit spread over Treasuries.",
     ),
-    "WALCL": MacroSeriesDef(
-        alias="WALCL",
-        fred_id="WALCL",
-        name="Federal Reserve Total Assets",
-        short_name="Fed Balance Sheet",
-        category="Liquidity & Credit",
+    "IG_OAS": MacroSeriesDef(
+        alias="IG_OAS",
+        fred_id="BAMLC0A0CM",
+        name="ICE BofA US Corporate IG OAS",
+        short_name="IG Credit OAS",
+        category="Credit Markets",
         default_units="lin",
-        display_unit="$T",
-        frequency="weekly",
-        description="Total assets held on the Federal Reserve balance sheet (trillions USD).",
-        scale_divisor=1_000_000.0,
+        display_unit="%",
+        frequency="daily",
+        description="US Investment-Grade corporate option-adjusted credit spread over Treasuries.",
+    ),
+    # --- 8. Global Macro ---
+    "USD_BROAD": MacroSeriesDef(
+        alias="USD_BROAD",
+        fred_id="DTWEXBGS",
+        name="Trade-Weighted US Dollar Index (Broad)",
+        short_name="Broad USD Index",
+        category="Global Macro",
+        default_units="lin",
+        display_unit="index",
+        frequency="daily",
+        description="Nominal Broad U.S. Dollar Index weighted against major trading partners.",
+    ),
+    "BRENT_OIL": MacroSeriesDef(
+        alias="BRENT_OIL",
+        fred_id="DCOILBRENTEU",
+        name="Brent Crude Oil Spot Price",
+        short_name="Brent Crude",
+        category="Global Macro",
+        default_units="lin",
+        display_unit="$",
+        frequency="daily",
+        description="Global benchmark Brent crude oil spot price ($/bbl).",
     ),
 }
 
@@ -215,7 +355,6 @@ def resolve_fred_series(raw: str, units_override: str = "auto") -> dict:
 
     defn = FRED_SERIES.get(cleaned)
     if defn is None:
-        # Check if raw matches a known fred_id
         for item in FRED_SERIES.values():
             if item.fred_id == cleaned:
                 defn = item
@@ -242,7 +381,6 @@ def resolve_fred_series(raw: str, units_override: str = "auto") -> dict:
         frequency = "daily"
         scale_divisor = 1.0
 
-    # Determine units
     suffix_map = {"LEVEL": "lin", "LIN": "lin", "YOY": "pc1", "PC1": "pc1", "CHG": "chg", "PCH": "pch"}
     if transform_suffix:
         units = suffix_map[transform_suffix]
@@ -287,3 +425,11 @@ def list_curated_fred_series() -> list[dict]:
         }
         for s in FRED_SERIES.values()
     ]
+
+
+def list_macro_domains() -> dict[str, list[dict]]:
+    """Group all curated FRED series into the 8 canonical macro domains."""
+    grouped: dict[str, list[dict]] = {d: [] for d in MACRO_DOMAINS}
+    for s in list_curated_fred_series():
+        grouped.setdefault(s["category"], []).append(s)
+    return grouped

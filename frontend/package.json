@@ -1,10 +1,11 @@
 {
-  "name": "market-pulse-v5-frontend",
+  "name": "market-pulse-v7-frontend",
   "private": true,
-  "version": "5.0.0",
+  "version": "7.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "typecheck": "tsc --noEmit",
     "build": "vite build",
     "preview": "vite preview"
   },

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from ..macro_series import FRED_SERIES, SCORECARD_ORDER, list_curated_fred_series
+from ..macro_series import FRED_SERIES, MACRO_DOMAINS, SCORECARD_ORDER, list_curated_fred_series, list_macro_domains
 from ..providers.fred_client import FredClient
 from ..providers.macro_news import MacroNewsProvider
 
@@ -123,6 +123,8 @@ class MacroService:
             "yield_curve": curve,
             "scorecard": scorecard,
             "fiscal_snapshot": debt,
+            "domain_order": list(MACRO_DOMAINS),
+            "domains": list_macro_domains(),
             "curated_series": list_curated_fred_series(),
             "as_of": curve.get("as_of") or debt.get("record_date"),
             "source": "fred+us_treasury_xml+fiscal_data" if self.fred.configured else "us_treasury_xml+fiscal_data",

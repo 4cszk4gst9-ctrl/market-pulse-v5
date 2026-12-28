@@ -27,7 +27,7 @@ import {
   Trash2,
   TrendingUp,
 } from "lucide-react";
-import { fetchCompare, searchGlobalEquities } from "../api";
+import { fetchCompare, getCompareCsvUrl, searchGlobalEquities } from "../api";
 import { formatPct, formatPrice, pctColorClass } from "../storage";
 import type {
   CompareLeg,
@@ -532,6 +532,14 @@ export const CompareTab: React.FC<CompareTabProps> = ({
                 </button>
               ))}
             </div>
+            <a
+              href={getCompareCsvUrl(leftTarget, rightTarget, windowOpt, rebalance, fxMode)}
+              download
+              className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition hover:border-blue-500/60 hover:text-white"
+              title="Download reconciled comparison series as Excel-ready CSV"
+            >
+              Export CSV
+            </a>
           </div>
         </form>
         {basketNotice && <p className="mt-2 text-xs text-emerald-400">{basketNotice}</p>}

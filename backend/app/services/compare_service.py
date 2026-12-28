@@ -1,184 +1,74 @@
-"""Institutional Compare & Baskets engine: weighted baskets, drift/monthly rebalancing, FRED:* dual-axis macro legs, USD FX conversion, Sharpe/Beta/Alpha/Up-Down Capture/Drawdown/Rolling Corr, and chart event pins."""
+"""Institutional Compare & Baskets engine built on centralized app.analytics.* modules.
+
+Phase 1 (Market Pulse v7) integrity guarantees:
+- Single source of truth via app.analytics.{returns, fx, ledger, risk, concentration}.
+- Zero contradiction between period-start chart/summary and horizon table.
+- Reconciled holdings-level P&L attribution across drift/monthly/quarterly/annual rebalancing.
+- Causal FX conversion (NO bfill look-ahead), honest 'usd' vs 'partial_usd' vs 'local' labeling.
+- Explicit adjustment coverage & return basis (never silently labels raw close as total_return).
+- Sourced risk-free rate (never silent hardcoded 0.04); labeled optional override.
+- Platform-wide DataProvenance metadata on every response.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import math
 from typing import Any, Optional
 
-import numpy as np
 import pandas as pd
 from fastapi import HTTPException
 
+from ..analytics import (
+    FX_PAIR_MAP,
+    HORIZON_LOOKBACKS,
+    WINDOW_SESSIONS,
+    FxConversionResult,
+    LedgerResult,
+    combine_return_basis,
+    compute_basket_concentration,
+    compute_big_move_stress,
+    compute_drawdown_recovery,
+    compute_horizon_returns,
+    compute_risk_metrics as _analytics_compute_risk_metrics,
+    compute_rolling_correlation,
+    convert_series_to_usd,
+    normalize_price_series,
+    pearson_corr,
+    resolve_basket_fx_status,
+    simulate_portfolio,
+    spearman_corr,
+)
+from ..analytics.ledger import VALID_REBALANCE_MODES
+from ..provenance import make_provenance
 from ..providers.edgar_client import EdgarClient
 from ..providers.fred_client import FredClient
 from ..providers.macro_news import MacroNewsProvider
 from ..providers.market_data import MarketDataProvider
 from ..security import parse_target_spec
 
-WINDOW_SESSIONS: dict[str, int] = {
-    "1M": 21,
-    "3M": 63,
-    "6M": 126,
-    "1Y": 252,
-    "3Y": 756,
-    "5Y": 1260,
-    "MAX": 5000,
-}
 
-HORIZON_LOOKBACKS: list[tuple[str, int]] = [
-    ("1D", 1),
-    ("1W", 5),
-    ("1M", 21),
-    ("3M", 63),
-    ("YTD", -1),
-    ("1Y", 252),
-    ("3Y", 756),
-]
-
-# Currency -> (Yahoo FX symbol, multiply_direct)
-# Direct pair (e.g. EURUSD=X = USD per 1 EUR): usd_px = local_px * fx
-# Inverted pair (e.g. JPY=X = JPY per 1 USD): usd_px = local_px / fx
-FX_PAIR_MAP: dict[str, tuple[str, bool]] = {
-    "EUR": ("EURUSD=X", True),
-    "GBP": ("GBPUSD=X", True),
-    "AUD": ("AUDUSD=X", True),
-    "NZD": ("NZDUSD=X", True),
-    "JPY": ("JPY=X", False),
-    "CHF": ("CHF=X", False),
-    "HKD": ("HKD=X", False),
-    "CAD": ("CAD=X", False),
-    "INR": ("INR=X", False),
-    "SEK": ("SEK=X", False),
-    "KRW": ("KRW=X", False),
-}
-
-
-def _pearson_corr(x: pd.Series, y: pd.Series) -> Optional[float]:
-    if len(x) < 5 or len(y) < 5:
-        return None
-    arr_x = x.to_numpy(dtype=float)
-    arr_y = y.to_numpy(dtype=float)
-    if np.std(arr_x) == 0 or np.std(arr_y) == 0:
-        return None
-    val = float(np.corrcoef(arr_x, arr_y)[0, 1])
-    return None if math.isnan(val) else round(val, 3)
-
-
-def _spearman_corr(x: pd.Series, y: pd.Series) -> Optional[float]:
-    """Spearman rank correlation computed strictly with pandas rank + numpy corrcoef (zero scipy)."""
-    if len(x) < 5 or len(y) < 5:
-        return None
-    rx = x.rank(method="average").to_numpy(dtype=float)
-    ry = y.rank(method="average").to_numpy(dtype=float)
-    if np.std(rx) == 0 or np.std(ry) == 0:
-        return None
-    val = float(np.corrcoef(rx, ry)[0, 1])
-    return None if math.isnan(val) else round(val, 3)
-
-
+# ---------------------------------------------------------------------------
+# Backward-compatibility wrappers (preserve existing v6 test imports)
+# ---------------------------------------------------------------------------
 def compute_drawdown_recovery_days(values: pd.Series) -> tuple[float, int | str | None]:
-    """Compute Max Drawdown % and recovery trading days (or 'Unrecovered' if not yet back to peak)."""
-    if len(values) < 2:
-        return 0.0, None
-    cum_max = values.cummax()
-    dd = (values / cum_max) - 1.0
-    trough_pos = int(np.argmin(dd.to_numpy(dtype=float)))
-    max_dd_pct = round(float(dd.iloc[trough_pos]) * 100.0, 2)
-    if max_dd_pct >= -0.01:
-        return max_dd_pct, 0
-
-    peak_val = float(cum_max.iloc[trough_pos])
-    after_trough = values.iloc[trough_pos + 1 :]
-    recovered = after_trough[after_trough >= peak_val * 0.9999]
-    if len(recovered) > 0:
-        rec_pos = int(values.index.get_loc(recovered.index[0]))
-        return max_dd_pct, max(1, rec_pos - trough_pos)
-    return max_dd_pct, "Unrecovered"
+    max_dd, rec_days, _, _, _ = compute_drawdown_recovery(values)
+    return (0.0 if max_dd is None else max_dd), rec_days
 
 
 def compute_risk_metrics(
     values: pd.Series,
     *,
     bench_returns: Optional[pd.Series] = None,
-    risk_free_annual: float = 0.04,
+    risk_free_annual: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Compute institutional risk & attribution metrics (Sharpe, Beta, Alpha, Up/Down Capture, Drawdown & Recovery)."""
-    rets = values.pct_change().dropna()
-    if len(rets) < 2:
-        return {
-            "total_return_pct": None,
-            "annualized_return_pct": None,
-            "annualized_vol_pct": None,
-            "sharpe_ratio": None,
-            "max_drawdown_pct": None,
-            "max_drawdown_recovery_days": None,
-            "return_vol_ratio": None,
-            "best_day_pct": None,
-            "worst_day_pct": None,
-            "beta_vs_other": None,
-            "alpha_annualized_pct": None,
-            "up_capture_pct": None,
-            "down_capture_pct": None,
-        }
-
-    total_ret = ((float(values.iloc[-1]) / float(values.iloc[0])) - 1.0) * 100.0
-    n_days = max(1, len(rets))
-    ann_ret_dec = (float(values.iloc[-1]) / float(values.iloc[0])) ** (252.0 / n_days) - 1.0
-    ann_ret_pct = ann_ret_dec * 100.0
-    ann_vol_dec = float(rets.std(ddof=1)) * math.sqrt(252.0)
-    ann_vol_pct = ann_vol_dec * 100.0
-
-    sharpe = ((ann_ret_dec - risk_free_annual) / ann_vol_dec) if ann_vol_dec > 0 else None
-    ret_vol = (ann_ret_pct / ann_vol_pct) if ann_vol_pct > 0 else None
-    max_dd_pct, recovery_days = compute_drawdown_recovery_days(values)
-
-    beta: Optional[float] = None
-    alpha_pct: Optional[float] = None
-    up_capture: Optional[float] = None
-    down_capture: Optional[float] = None
-
-    if bench_returns is not None:
-        aligned = pd.concat([rets.rename("a"), bench_returns.rename("b")], axis=1).dropna()
-        if len(aligned) >= 5:
-            a_arr = aligned["a"].to_numpy(dtype=float)
-            b_arr = aligned["b"].to_numpy(dtype=float)
-            var_b = float(np.var(b_arr, ddof=1))
-            if var_b > 0:
-                cov = float(np.cov(a_arr, b_arr, ddof=1)[0, 1])
-                if not math.isnan(cov):
-                    beta = round(cov / var_b, 2)
-                    b_ann_dec = float((1.0 + aligned["b"]).prod()) ** (252.0 / len(aligned)) - 1.0
-                    alpha_dec = (ann_ret_dec - risk_free_annual) - beta * (b_ann_dec - risk_free_annual)
-                    if not math.isnan(alpha_dec):
-                        alpha_pct = round(alpha_dec * 100.0, 2)
-
-            up_mask = aligned["b"] > 0
-            down_mask = aligned["b"] < 0
-            if int(up_mask.sum()) >= 2:
-                b_up_mean = float(aligned.loc[up_mask, "b"].mean())
-                if b_up_mean > 0:
-                    up_capture = round((float(aligned.loc[up_mask, "a"].mean()) / b_up_mean) * 100.0, 1)
-            if int(down_mask.sum()) >= 2:
-                b_dn_mean = float(aligned.loc[down_mask, "b"].mean())
-                if b_dn_mean < 0:
-                    down_capture = round((float(aligned.loc[down_mask, "a"].mean()) / b_dn_mean) * 100.0, 1)
-
-    return {
-        "total_return_pct": round(total_ret, 2),
-        "annualized_return_pct": round(ann_ret_pct, 2) if not math.isnan(ann_ret_pct) else None,
-        "annualized_vol_pct": round(ann_vol_pct, 2) if not math.isnan(ann_vol_pct) else None,
-        "sharpe_ratio": round(sharpe, 2) if (sharpe is not None and not math.isnan(sharpe)) else None,
-        "max_drawdown_pct": max_dd_pct,
-        "max_drawdown_recovery_days": recovery_days,
-        "return_vol_ratio": round(ret_vol, 2) if (ret_vol is not None and not math.isnan(ret_vol)) else None,
-        "best_day_pct": round(float(rets.max()) * 100.0, 2),
-        "worst_day_pct": round(float(rets.min()) * 100.0, 2),
-        "beta_vs_other": beta,
-        "alpha_annualized_pct": alpha_pct,
-        "up_capture_pct": up_capture,
-        "down_capture_pct": down_capture,
-    }
+    res = _analytics_compute_risk_metrics(
+        values,
+        benchmark_returns=bench_returns,
+        rf_override_annual=risk_free_annual,
+        rf_source_label="explicit_param" if risk_free_annual is not None else "unavailable",
+        allow_small_sample=True,
+    )
+    return res.to_dict()
 
 
 def simulate_basket_series(
@@ -188,117 +78,13 @@ def simulate_basket_series(
     rebalance: str = "drift",
     initial_capital: float = 10_000.0,
 ) -> pd.Series:
-    """Simulate a weighted basket ($10,000 start) with either buy-and-hold ('drift') or 'monthly' rebalancing."""
-    cols = [c for c in weights.keys() if c in df.columns]
-    if not cols:
-        raise ValueError("No valid columns for basket simulation.")
-    w_sum = sum(weights[c] for c in cols)
-    norm_w = {c: weights[c] / w_sum for c in cols}
-
-    sub = df[cols].dropna()
-    if len(sub) < 2:
-        raise ValueError("Insufficient aligned rows for basket simulation.")
-
-    if rebalance != "monthly" or len(cols) == 1:
-        shares = {c: (initial_capital * norm_w[c]) / float(sub[c].iloc[0]) for c in cols}
-        return sum(sub[c] * shares[c] for c in cols)
-
-    # Monthly rebalancing on the first trading session of each calendar month
-    dates = list(sub.index)
-    values = np.zeros(len(dates), dtype=float)
-    shares = {c: (initial_capital * norm_w[c]) / float(sub[c].iloc[0]) for c in cols}
-    prev_ym = str(dates[0])[:7]
-
-    for i, dt in enumerate(dates):
-        cur_ym = str(dt)[:7]
-        total_val = sum(shares[c] * float(sub[c].iloc[i]) for c in cols)
-        values[i] = total_val
-        if cur_ym != prev_ym and total_val > 0:
-            shares = {c: (total_val * norm_w[c]) / float(sub[c].iloc[i]) for c in cols}
-            prev_ym = cur_ym
-
-    return pd.Series(values, index=sub.index, dtype=float)
-
-
-def _compute_big_move_stress(a_rets: pd.Series, b_rets: pd.Series, top_n: int = 5) -> dict[str, Any]:
-    df = pd.concat([a_rets.rename("a"), b_rets.rename("b")], axis=1).dropna()
-    if len(df) < 4:
-        return {"sample_size": 0, "on_a_biggest_up_days": None, "on_a_biggest_down_days": None}
-
-    k = min(top_n, max(2, len(df) // 4))
-    up_days = df.nlargest(k, "a")
-    down_days = df.nsmallest(k, "a")
-
-    def _summarize(sub: pd.DataFrame, positive: bool) -> dict[str, Any]:
-        same_dir = int(((sub["b"] > 0) if positive else (sub["b"] < 0)).sum())
-        days_list = [
-            {
-                "date": str(idx),
-                "a_return_pct": round(float(row["a"]) * 100.0, 2),
-                "b_return_pct": round(float(row["b"]) * 100.0, 2),
-            }
-            for idx, row in sub.iterrows()
-        ]
-        return {
-            "count": len(sub),
-            "avg_a_return_pct": round(float(sub["a"].mean()) * 100.0, 2),
-            "avg_b_return_pct": round(float(sub["b"].mean()) * 100.0, 2),
-            "median_b_return_pct": round(float(sub["b"].median()) * 100.0, 2),
-            "same_direction_pct": round((same_dir / len(sub)) * 100.0, 1),
-            "days": days_list,
-        }
-
-    return {
-        "sample_size": len(df),
-        "on_a_biggest_up_days": _summarize(up_days, positive=True),
-        "on_a_biggest_down_days": _summarize(down_days, positive=False),
-    }
-
-
-def _series_return_for_horizon(series: pd.Series, label: str, lookback: int) -> Optional[float]:
-    if len(series) < 2:
-        return None
-    latest = float(series.iloc[-1])
-    if label == "YTD":
-        try:
-            latest_year = int(str(series.index[-1])[:4])
-            prev_year = series[[int(str(d)[:4]) < latest_year for d in series.index]]
-            if len(prev_year) > 0:
-                base = float(prev_year.iloc[-1])
-            else:
-                curr_year = series[[int(str(d)[:4]) == latest_year for d in series.index]]
-                base = float(curr_year.iloc[0]) if len(curr_year) >= 2 else None
-            if base and base > 0:
-                return round(((latest / base) - 1.0) * 100.0, 2)
-        except Exception:
-            return None
-        return None
-
-    if len(series) <= lookback:
-        min_req = {252: 230, 756: 650}.get(lookback)
-        if min_req and len(series) >= min_req:
-            base = float(series.iloc[0])
-            return round(((latest / base) - 1.0) * 100.0, 2) if base > 0 else None
-        return None
-    base = float(series.iloc[-1 - lookback])
-    if base <= 0:
-        return None
-    return round(((latest / base) - 1.0) * 100.0, 2)
-
-
-def _compute_rolling_corr_60d(a_daily: pd.Series, b_daily: pd.Series) -> dict[str, Optional[float]]:
-    aligned = pd.concat([a_daily.rename("a"), b_daily.rename("b")], axis=1).dropna()
-    if len(aligned) < 10:
-        return {}
-    win = min(60, max(10, len(aligned) // 3))
-    rolling = aligned["a"].rolling(win).corr(aligned["b"])
-    out: dict[str, Optional[float]] = {}
-    for dt, val in rolling.items():
-        if pd.isna(val) or math.isnan(float(val)) or math.isinf(float(val)):
-            out[str(dt)] = None
-        else:
-            out[str(dt)] = round(float(val), 3)
-    return out
+    ledger = simulate_portfolio(
+        df,
+        weights,
+        rebalance=rebalance,
+        initial_capital=initial_capital,
+    )
+    return ledger.portfolio_values
 
 
 class CompareService:
@@ -325,6 +111,10 @@ class CompareService:
         window: str = "1Y",
         rebalance: str = "drift",
         fx: str = "local",
+        methodology: str = "period_start",
+        initial_capital: float = 10_000.0,
+        tx_cost_bps: float = 0.0,
+        rf_override: Optional[float] = None,
     ) -> dict[str, Any]:
         win = window.strip().upper()
         if win not in WINDOW_SESSIONS:
@@ -333,32 +123,68 @@ class CompareService:
                 detail=f"Invalid window '{window}'. Allowed: {', '.join(WINDOW_SESSIONS.keys())}",
             )
         rebal = rebalance.strip().lower()
-        if rebal not in ("drift", "monthly"):
-            raise HTTPException(status_code=400, detail="Invalid rebalance mode. Allowed: drift, monthly.")
+        if rebal not in VALID_REBALANCE_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid rebalance mode. Allowed: {', '.join(VALID_REBALANCE_MODES)}.",
+            )
         fx_mode = fx.strip().lower()
         if fx_mode not in ("local", "usd"):
             raise HTTPException(status_code=400, detail="Invalid fx mode. Allowed: local, usd.")
+        meth = methodology.strip().lower()
+        if meth not in ("period_start", "continuous_strategy"):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid methodology. Allowed: period_start, continuous_strategy.",
+            )
 
         spec_a = parse_target_spec(left_raw)
         spec_b = parse_target_spec(right_raw)
 
-        # Handle Dual-Axis FRED:* Macro Overlay mode when either leg is a FRED series
+        # Dual-Axis FRED:* Macro Overlay mode when either leg is a FRED series
         if spec_a["kind"] == "fred" or spec_b["kind"] == "fred":
-            return await self._compare_with_fred(spec_a, spec_b, window=win, rebalance=rebal, fx_mode=fx_mode)
+            return await self._compare_with_fred(
+                spec_a,
+                spec_b,
+                window=win,
+                rebalance=rebal,
+                fx_mode=fx_mode,
+                methodology=meth,
+                initial_capital=initial_capital,
+                tx_cost_bps=tx_cost_bps,
+                rf_override=rf_override,
+            )
 
-        return await self._compare_equities(spec_a, spec_b, window=win, rebalance=rebal, fx_mode=fx_mode)
+        return await self._compare_equities(
+            spec_a,
+            spec_b,
+            window=win,
+            rebalance=rebal,
+            fx_mode=fx_mode,
+            methodology=meth,
+            initial_capital=initial_capital,
+            tx_cost_bps=tx_cost_bps,
+            rf_override=rf_override,
+        )
 
-    async def _fetch_risk_free_rate(self) -> float:
+    async def _fetch_risk_free_rate(
+        self, rf_override: Optional[float] = None
+    ) -> tuple[Optional[float], str]:
+        """Resolve risk-free rate from explicit override or live Treasury yields (never silent 0.04)."""
+        if rf_override is not None:
+            return float(rf_override), "user_override"
         if self.macro_news is not None:
             try:
                 y = await self.macro_news.fetch_treasury_yields()
+                if y.get("us3m") is not None:
+                    return float(y["us3m"]) / 100.0, "us_treasury_3m"
                 if y.get("us2y") is not None:
-                    return float(y["us2y"]) / 100.0
+                    return float(y["us2y"]) / 100.0, "us_treasury_2y"
                 if y.get("us10y") is not None:
-                    return float(y["us10y"]) / 100.0
+                    return float(y["us10y"]) / 100.0, "us_treasury_10y"
             except Exception:
                 pass
-        return 0.04
+        return None, "unavailable"
 
     async def _fetch_equity_price_frame(
         self,
@@ -366,7 +192,13 @@ class CompareService:
         *,
         window: str,
         fx_mode: str,
-    ) -> tuple[pd.DataFrame, dict[str, dict[str, Any]], bool]:
+    ) -> tuple[
+        pd.DataFrame,
+        dict[str, dict[str, Any]],
+        dict[str, str],
+        dict[str, float],
+        dict[str, FxConversionResult],
+    ]:
         range_str = "max" if window == "MAX" else ("5y" if window == "5Y" else "3y")
 
         async def _fetch(sym: str) -> tuple[str, Optional[dict[str, Any]]]:
@@ -379,57 +211,91 @@ class CompareService:
             raise HTTPException(status_code=404, detail="Unable to retrieve historical prices for the requested targets.")
 
         # Fetch FX series if fx_mode == "usd" and non-USD currencies exist
-        fx_applied = False
-        fx_series_map: dict[str, tuple[pd.Series, bool]] = {}
+        fx_series_map: dict[str, pd.Series] = {}
         if fx_mode == "usd":
             needed_ccy = {
-                ch.get("currency", "USD")
+                str(ch.get("currency") or "USD").upper()
                 for ch in charts_by_sym.values()
-                if ch.get("currency", "USD") != "USD" and ch.get("currency", "USD") in FX_PAIR_MAP
+                if str(ch.get("currency") or "USD").upper() != "USD"
+                and str(ch.get("currency") or "USD").upper() in FX_PAIR_MAP
             }
             if needed_ccy:
                 async def _fetch_fx(ccy: str):
-                    pair_sym, direct = FX_PAIR_MAP[ccy]
+                    pair_sym, _direct = FX_PAIR_MAP[ccy]
                     ch = await self.market_data.fetch_chart(pair_sym, range_str=range_str, interval="1d", ttl_seconds=600.0)
-                    return ccy, ch, direct
+                    return ccy, ch
 
                 fx_res = await asyncio.gather(*[_fetch_fx(c) for c in needed_ccy])
-                for ccy, ch, direct in fx_res:
+                for ccy, ch in fx_res:
                     if ch and ch.get("history"):
                         s = pd.Series(
                             [b["close"] for b in ch["history"]],
                             index=[b["date"] for b in ch["history"]],
                             dtype=float,
                         )
-                        s = s[~s.index.duplicated(keep="last")]
-                        fx_series_map[ccy] = (s, direct)
+                        s = s[~s.index.duplicated(keep="last")].sort_index()
+                        fx_series_map[ccy] = s
 
         series_map: dict[str, pd.Series] = {}
+        basis_by_sym: dict[str, str] = {}
+        coverage_by_sym: dict[str, float] = {}
+        fx_results: dict[str, FxConversionResult] = {}
+
         for sym, ch in charts_by_sym.items():
-            dates = [b["date"] for b in ch["history"]]
-            closes = [b.get("adj_close") or b["close"] for b in ch["history"]]
-            s = pd.Series(closes, index=dates, dtype=float)
-            s = s[~s.index.duplicated(keep="last")]
-            ccy = ch.get("currency", "USD")
-            if fx_mode == "usd" and ccy in fx_series_map:
-                fx_s, direct = fx_series_map[ccy]
-                aligned_fx = fx_s.reindex(s.index).ffill().bfill()
-                if aligned_fx.notna().any():
-                    s = (s * aligned_fx) if direct else (s / aligned_fx.replace(0, np.nan))
-                    fx_applied = True
-            series_map[sym] = s
+            ccy = str(ch.get("currency") or "USD").upper()
+            src = str(ch.get("source") or "")
+            norm = normalize_price_series(
+                ch["history"],
+                preferred_basis="total_return",
+                currency=ccy,
+                exchange_timezone=ch.get("exchange_timezone"),
+                source=src,
+            )
+            basis_by_sym[sym] = norm.basis
+            coverage_by_sym[sym] = norm.adjustment_coverage_pct
+
+            if fx_mode == "usd":
+                fx_res = convert_series_to_usd(
+                    norm.series,
+                    ccy,
+                    fx_series_map.get(ccy),
+                    symbol=sym,
+                    max_ffill_days=3,
+                )
+                fx_results[sym] = fx_res
+                series_map[sym] = fx_res.series
+            else:
+                fx_results[sym] = FxConversionResult(
+                    symbol=sym,
+                    currency=ccy,
+                    series=norm.series,
+                    local_series=norm.series,
+                    fx_series=None,
+                    fully_converted=(ccy == "USD"),
+                    local_return_pct=None,
+                    fx_return_pct=0.0 if ccy == "USD" else None,
+                    usd_return_pct=None,
+                )
+                series_map[sym] = norm.series
 
         price_frame = pd.DataFrame(series_map).sort_index().ffill(limit=2)
-        return price_frame, charts_by_sym, fx_applied
+        return price_frame, charts_by_sym, basis_by_sym, coverage_by_sym, fx_results
 
     def _build_leg_stats(
         self,
         spec: dict[str, Any],
         price_frame: pd.DataFrame,
         charts_by_sym: dict[str, dict[str, Any]],
+        basis_by_sym: dict[str, str],
+        coverage_by_sym: dict[str, float],
+        fx_results: dict[str, FxConversionResult],
         window_df: pd.DataFrame,
         rebalance: str,
-    ) -> tuple[pd.Series, pd.Series, list[dict[str, Any]], list[str], list[str], str]:
+        *,
+        initial_capital: float = 10_000.0,
+        tx_cost_bps: float = 0.0,
+        methodology: str = "period_start",
+    ) -> tuple[LedgerResult, LedgerResult, list[dict[str, Any]], list[str], list[str], str, float, dict[str, Any]]:
         available = [t for t in spec["tickers"] if t in price_frame.columns and price_frame[t].dropna().shape[0] >= 2]
         missing = [t for t in spec["tickers"] if t not in available]
         if not available:
@@ -446,41 +312,67 @@ class CompareService:
         if len(w_sub) < 2:
             raise HTTPException(status_code=400, detail=f"Insufficient overlapping trading history for {spec['id']}.")
 
-        win_val = simulate_basket_series(w_sub, norm_w, rebalance=rebalance, initial_capital=10_000.0)
-        f_sub = price_frame[available].dropna()
-        full_val = simulate_basket_series(f_sub, norm_w, rebalance=rebalance, initial_capital=10_000.0)
+        # Window-specific period-start simulation (reconciles 100% with chart & summary)
+        win_ledger = simulate_portfolio(
+            w_sub,
+            norm_w,
+            rebalance=rebalance,
+            initial_capital=initial_capital,
+            tx_cost_bps=tx_cost_bps,
+            methodology="period_start",
+        )
 
+        # Continuous strategy simulation across full available history (used only when explicitly requested or for multi-year horizons)
+        f_sub = price_frame[available].dropna()
+        full_ledger = simulate_portfolio(
+            f_sub,
+            norm_w,
+            rebalance=rebalance,
+            initial_capital=initial_capital,
+            tx_cost_bps=tx_cost_bps,
+            methodology="continuous_strategy",
+        )
+
+        # Build constituent rows from the EXACT reconciled ledger
+        ledger_for_contrib = win_ledger if methodology == "period_start" else full_ledger
         constituents: list[dict[str, Any]] = []
         currencies: list[str] = []
-        sources = set()
-        for t in available:
+        bases: list[str] = []
+        cov_vals: list[float] = []
+
+        for c in ledger_for_contrib.constituents:
+            t = c.symbol
             chart = charts_by_sym[t]
-            sources.add(str(chart.get("source") or ""))
-            curr = chart.get("currency") or "USD"
+            curr = str(chart.get("currency") or "USD").upper()
             if curr not in currencies:
                 currencies.append(curr)
-            start_px = float(w_sub[t].iloc[0])
-            end_px = float(w_sub[t].iloc[-1])
-            ret_pct = ((end_px / start_px) - 1.0) * 100.0
-            alloc = 10_000.0 * norm_w[t]
-            end_val = alloc * (end_px / start_px)
-            constituents.append(
+            bases.append(basis_by_sym.get(t, "raw_close"))
+            cov_vals.append(coverage_by_sym.get(t, 0.0))
+            fx_info = fx_results.get(t)
+            row = c.to_dict()
+            row.update(
                 {
-                    "symbol": t,
                     "name": chart.get("name") or t,
                     "currency": curr,
                     "currency_symbol": chart.get("currency_symbol") or "$",
                     "price": chart.get("price"),
                     "change_1d_pct": chart.get("change_pct"),
-                    "window_return_pct": round(ret_pct, 2),
-                    "ending_value": round(end_val, 2),
-                    "dollar_contribution": round(end_val - alloc, 2),
-                    "weight_start_pct": round(norm_w[t] * 100.0, 1),
+                    "return_basis": basis_by_sym.get(t, "raw_close"),
+                    "fx_local_return_pct": fx_info.local_return_pct if fx_info else None,
+                    "fx_return_pct": fx_info.fx_return_pct if fx_info else None,
+                    "fx_fully_converted": fx_info.fully_converted if fx_info else (curr == "USD"),
                 }
             )
-        constituents.sort(key=lambda x: x["window_return_pct"], reverse=True)
-        return_basis = "total_return" if all("yahoo" in s or "fake" in s for s in sources if s) else "price_only"
-        return full_val, win_val, constituents, currencies, missing, return_basis
+            constituents.append(row)
+
+        combined_basis = combine_return_basis(bases)
+        avg_cov = round(sum(cov_vals) / len(cov_vals), 2) if cov_vals else 0.0
+        concentration = (
+            compute_basket_concentration(ledger_for_contrib.constituents)
+            if spec["kind"] != "ticker"
+            else {}
+        )
+        return full_ledger, win_ledger, constituents, currencies, missing, combined_basis, avg_cov, concentration
 
     async def _collect_side_context(
         self,
@@ -496,8 +388,8 @@ class CompareService:
                 if ev["date"] in valid_dates:
                     events.append(ev)
 
-        left_sym = spec_a["tickers"][0] if spec_a["kind"] == "ticker" else (spec_a["tickers"][0] if spec_a["tickers"] else None)
-        right_sym = spec_b["tickers"][0] if spec_b["kind"] == "ticker" else (spec_b["tickers"][0] if spec_b["tickers"] else None)
+        left_sym = spec_a["tickers"][0] if spec_a["tickers"] else None
+        right_sym = spec_b["tickers"][0] if spec_b["tickers"] else None
 
         left_news: list[dict[str, Any]] = []
         right_news: list[dict[str, Any]] = []
@@ -542,7 +434,6 @@ class CompareService:
                     )
 
         events.sort(key=lambda e: e["date"])
-        # Cap event pins to keep chart clean
         if len(events) > 16:
             events = events[-16:]
 
@@ -562,11 +453,15 @@ class CompareService:
         window: str,
         rebalance: str,
         fx_mode: str,
+        methodology: str = "period_start",
+        initial_capital: float = 10_000.0,
+        tx_cost_bps: float = 0.0,
+        rf_override: Optional[float] = None,
     ) -> dict[str, Any]:
         unique_tickers = list(dict.fromkeys(spec_a["tickers"] + spec_b["tickers"]))
-        (price_frame, charts_by_sym, fx_applied), rf_rate = await asyncio.gather(
+        (price_frame, charts_by_sym, basis_by_sym, cov_by_sym, fx_results), (rf_rate, rf_source) = await asyncio.gather(
             self._fetch_equity_price_frame(unique_tickers, window=window, fx_mode=fx_mode),
-            self._fetch_risk_free_rate(),
+            self._fetch_risk_free_rate(rf_override=rf_override),
         )
 
         avail_a = [t for t in spec_a["tickers"] if t in price_frame.columns]
@@ -584,32 +479,43 @@ class CompareService:
         sessions = WINDOW_SESSIONS[window]
         window_df = aligned_all if window == "MAX" else aligned_all.tail(sessions + 1)
 
-        full_a, win_a, const_a, curr_a, missing_a, basis_a = self._build_leg_stats(
-            spec_a, price_frame, charts_by_sym, window_df, rebalance
+        full_a, win_a, const_a, curr_a, missing_a, basis_a, cov_a, conc_a = self._build_leg_stats(
+            spec_a, price_frame, charts_by_sym, basis_by_sym, cov_by_sym, fx_results, window_df, rebalance,
+            initial_capital=initial_capital, tx_cost_bps=tx_cost_bps, methodology=methodology,
         )
-        full_b, win_b, const_b, curr_b, missing_b, basis_b = self._build_leg_stats(
-            spec_b, price_frame, charts_by_sym, window_df, rebalance
+        full_b, win_b, const_b, curr_b, missing_b, basis_b, cov_b, conc_b = self._build_leg_stats(
+            spec_b, price_frame, charts_by_sym, basis_by_sym, cov_by_sym, fx_results, window_df, rebalance,
+            initial_capital=initial_capital, tx_cost_bps=tx_cost_bps, methodology=methodology,
         )
 
-        pair_win = pd.concat([win_a.rename("a"), win_b.rename("b")], axis=1).dropna()
-        a_10k = (pair_win["a"] / float(pair_win["a"].iloc[0])) * 10_000.0
-        b_10k = (pair_win["b"] / float(pair_win["b"].iloc[0])) * 10_000.0
-        a_ret = ((a_10k / 10_000.0) - 1.0) * 100.0
-        b_ret = ((b_10k / 10_000.0) - 1.0) * 100.0
+        # In period_start mode (default), use the window-initialized ledger for chart/summary/matching horizon.
+        # In continuous_strategy mode, rebase the continuous full-history ledger at window start.
+        pair_win = pd.concat([win_a.portfolio_values.rename("a"), win_b.portfolio_values.rename("b")], axis=1).dropna()
+        pair_full = pd.concat([full_a.portfolio_values.rename("a"), full_b.portfolio_values.rename("b")], axis=1).dropna()
+
+        if methodology == "continuous_strategy":
+            pair_chart_src = pair_full.reindex(pair_win.index).dropna()
+        else:
+            pair_chart_src = pair_win
+
+        a_cap = (pair_chart_src["a"] / float(pair_chart_src["a"].iloc[0])) * initial_capital
+        b_cap = (pair_chart_src["b"] / float(pair_chart_src["b"].iloc[0])) * initial_capital
+        a_ret = ((a_cap / initial_capital) - 1.0) * 100.0
+        b_ret = ((b_cap / initial_capital) - 1.0) * 100.0
         spread = a_ret - b_ret
-        rel_ratio = (a_10k / b_10k) * 100.0
-        a_dd = ((a_10k / a_10k.cummax()) - 1.0) * 100.0
-        b_dd = ((b_10k / b_10k.cummax()) - 1.0) * 100.0
+        rel_ratio = (a_cap / b_cap) * 100.0
+        a_dd = ((a_cap / a_cap.cummax()) - 1.0) * 100.0
+        b_dd = ((b_cap / b_cap.cummax()) - 1.0) * 100.0
 
-        a_daily = a_10k.pct_change().dropna()
-        b_daily = b_10k.pct_change().dropna()
-        rolling_corr = _compute_rolling_corr_60d(a_daily, b_daily)
+        a_daily = a_cap.pct_change().dropna()
+        b_daily = b_cap.pct_change().dropna()
+        rolling_corr, rolling_win = compute_rolling_correlation(a_daily, b_daily, window=60, min_obs=10)
 
         chart_series = [
             {
                 "date": str(dt),
-                "a_growth_10k": round(float(a_10k.loc[dt]), 2),
-                "b_growth_10k": round(float(b_10k.loc[dt]), 2),
+                "a_growth_10k": round(float(a_cap.loc[dt]), 2),
+                "b_growth_10k": round(float(b_cap.loc[dt]), 2),
                 "a_return_pct": round(float(a_ret.loc[dt]), 2),
                 "b_return_pct": round(float(b_ret.loc[dt]), 2),
                 "spread_pct": round(float(spread.loc[dt]), 2),
@@ -618,37 +524,60 @@ class CompareService:
                 "b_drawdown_pct": round(float(b_dd.loc[dt]), 2),
                 "rolling_corr_60d": rolling_corr.get(str(dt)),
             }
-            for dt in pair_win.index
+            for dt in pair_chart_src.index
         ]
 
-        pair_full = pd.concat([full_a.rename("a"), full_b.rename("b")], axis=1).dropna()
+        # Horizon table RECONCILIATION FIX:
+        # In period_start mode, every horizon row that fits inside the active window is computed on the
+        # EXACT same period-start series (and specifically the row matching `window` equals the summary total_return_pct).
+        # Longer horizons use period-start simulation on that horizon slice of aligned_all!
         horizons = []
+        raw_h_a = compute_horizon_returns(pair_full["a"], horizons=HORIZON_LOOKBACKS, strict_history=False)
+        raw_h_b = compute_horizon_returns(pair_full["b"], horizons=HORIZON_LOOKBACKS, strict_history=False)
+
         for label, lookback in HORIZON_LOOKBACKS:
-            ra = _series_return_for_horizon(pair_full["a"], label, lookback)
-            rb = _series_return_for_horizon(pair_full["b"], label, lookback)
+            if methodology == "period_start" and label == window:
+                # Guaranteed exact reconciliation with summary & chart
+                ra = round(float(a_ret.iloc[-1]), 2)
+                rb = round(float(b_ret.iloc[-1]), 2)
+                h_method = "period_start"
+            elif methodology == "period_start" and lookback > 0 and len(aligned_all) > lookback:
+                h_df = aligned_all.tail(lookback + 1)
+                h_w_a = {t: spec_a["weights"][t] for t in avail_a}
+                h_w_b = {t: spec_b["weights"][t] for t in avail_b}
+                la = simulate_portfolio(h_df[avail_a], h_w_a, rebalance=rebalance, initial_capital=initial_capital, tx_cost_bps=tx_cost_bps, methodology="period_start")
+                lb = simulate_portfolio(h_df[avail_b], h_w_b, rebalance=rebalance, initial_capital=initial_capital, tx_cost_bps=tx_cost_bps, methodology="period_start")
+                ra = round(la.total_return_pct, 2)
+                rb = round(lb.total_return_pct, 2)
+                h_method = "period_start"
+            else:
+                ra = raw_h_a[label].return_pct
+                rb = raw_h_b[label].return_pct
+                h_method = "continuous_strategy"
+
             diff = round(ra - rb, 2) if (ra is not None and rb is not None) else None
-            horizons.append({"horizon": label, "a_return_pct": ra, "b_return_pct": rb, "diff_pct": diff})
+            horizons.append({
+                "horizon": label,
+                "a_return_pct": ra,
+                "b_return_pct": rb,
+                "diff_pct": diff,
+                "methodology": h_method,
+            })
 
-        risk_a = compute_risk_metrics(a_10k, bench_returns=b_daily, risk_free_annual=rf_rate)
-        risk_b = compute_risk_metrics(b_10k, bench_returns=a_daily, risk_free_annual=rf_rate)
-        pearson = _pearson_corr(a_daily, b_daily)
-        spearman = _spearman_corr(a_daily, b_daily)
-        stress = _compute_big_move_stress(a_daily, b_daily, top_n=5)
+        risk_a = _analytics_compute_risk_metrics(
+            a_cap, benchmark_returns=b_daily, rf_override_annual=rf_rate, rf_source_label=rf_source, allow_small_sample=False
+        ).to_dict()
+        risk_b = _analytics_compute_risk_metrics(
+            b_cap, benchmark_returns=a_daily, rf_override_annual=rf_rate, rf_source_label=rf_source, allow_small_sample=False
+        ).to_dict()
+        pearson = pearson_corr(a_daily, b_daily, min_obs=5)
+        spearman = spearman_corr(a_daily, b_daily, min_obs=5)
+        stress = compute_big_move_stress(a_daily, b_daily, top_n=5)
 
+        all_fx_results = [fx_results[t] for t in unique_tickers if t in fx_results]
+        actual_fx_mode, unconverted_tickers, mixed_disclosure = resolve_basket_fx_status(fx_mode, all_fx_results)
         all_currencies = list(dict.fromkeys(curr_a + curr_b))
         mixed_currency = len(all_currencies) > 1
-        mixed_disclosure: Optional[str] = None
-        if mixed_currency:
-            if fx_mode == "usd" and fx_applied:
-                mixed_disclosure = (
-                    f"USD FX-Adjusted ({', '.join(all_currencies)} → USD): non-USD constituents are converted to USD "
-                    "using daily spot FX series (cross-exchange dates aligned via ffill limit=2)."
-                )
-            else:
-                mixed_disclosure = (
-                    f"Mixed-currency comparison ({', '.join(all_currencies)}): returns and $10,000 growth are computed "
-                    "in each security's local listing currency without FX conversion (toggle 'USD FX' to convert to USD)."
-                )
 
         if spec_a["kind"] == "ticker" and spec_a["id"] in charts_by_sym:
             spec_a["full_name"] = charts_by_sym[spec_a["id"]].get("name") or spec_a["id"]
@@ -662,23 +591,56 @@ class CompareService:
 
         verdict = self._build_verdict(spec_a["label"], spec_b["label"], window, risk_a, risk_b, pearson, spearman, stress)
 
+        active_ledger_a = win_a if methodology == "period_start" else full_a
+        active_ledger_b = win_b if methodology == "period_start" else full_b
+
+        provenance = make_provenance(
+            source=",".join(sorted({str(charts_by_sym[t].get("source") or "") for t in common_cols if t in charts_by_sym})) or "market_data",
+            observation_date=chart_series[-1]["date"],
+            currency="USD" if actual_fx_mode == "usd" else (all_currencies[0] if len(all_currencies) == 1 else "MIXED"),
+            unit="USD" if actual_fx_mode == "usd" else "index",
+            methodology=f"{combine_return_basis([basis_a, basis_b])}|{methodology}",
+            coverage_pct=round((cov_a + cov_b) / 2.0, 2),
+            actual_observations=len(chart_series),
+            expected_observations=None if window == "MAX" else WINDOW_SESSIONS[window],
+            freshness="live",
+            missing_or_fallback=(
+                f"Missing tickers: {', '.join(missing_a + missing_b)}" if (missing_a or missing_b)
+                else (f"Unconverted FX: {', '.join(unconverted_tickers)}" if unconverted_tickers else None)
+            ),
+        )
+
         return {
             "chart_mode": "standard",
             "window": window,
             "rebalance": rebalance,
-            "fx_mode": "usd" if (fx_mode == "usd" and fx_applied) else "local",
-            "risk_free_rate_pct": round(rf_rate * 100.0, 2),
+            "methodology": methodology,
+            "initial_capital": initial_capital,
+            "tx_cost_bps": tx_cost_bps,
+            "fx_mode": actual_fx_mode,
+            "unconverted_tickers": unconverted_tickers,
+            "risk_free_rate_pct": round(rf_rate * 100.0, 2) if rf_rate is not None else None,
+            "risk_free_source": rf_source,
+            "rolling_corr_window": rolling_win,
             "start_date": chart_series[0]["date"],
             "end_date": chart_series[-1]["date"],
             "as_of": chart_series[-1]["date"],
             "sessions": len(chart_series),
+            "provenance": provenance,
             "left": {
                 **spec_a,
                 "currencies": curr_a,
                 "missing_tickers": missing_a,
                 "return_basis": basis_a,
+                "adjustment_coverage_pct": cov_a,
                 "ending_value_10k": chart_series[-1]["a_growth_10k"],
+                "total_tx_costs": round(active_ledger_a.total_tx_costs, 2),
+                "total_turnover_pct": round(active_ledger_a.total_turnover_pct, 2),
+                "rebalance_count": active_ledger_a.rebalance_count,
+                "reconciled": active_ledger_a.reconciled,
+                "reconciliation_error": round(active_ledger_a.reconciliation_error, 6),
                 "risk": risk_a,
+                "concentration": conc_a,
                 "constituents": const_a if spec_a["kind"] != "ticker" else [],
             },
             "right": {
@@ -686,8 +648,15 @@ class CompareService:
                 "currencies": curr_b,
                 "missing_tickers": missing_b,
                 "return_basis": basis_b,
+                "adjustment_coverage_pct": cov_b,
                 "ending_value_10k": chart_series[-1]["b_growth_10k"],
+                "total_tx_costs": round(active_ledger_b.total_tx_costs, 2),
+                "total_turnover_pct": round(active_ledger_b.total_turnover_pct, 2),
+                "rebalance_count": active_ledger_b.rebalance_count,
+                "reconciled": active_ledger_b.reconciled,
+                "reconciliation_error": round(active_ledger_b.reconciliation_error, 6),
                 "risk": risk_b,
+                "concentration": conc_b,
                 "constituents": const_b if spec_b["kind"] != "ticker" else [],
             },
             "mixed_currency": mixed_currency,
@@ -711,6 +680,10 @@ class CompareService:
         window: str,
         rebalance: str,
         fx_mode: str,
+        methodology: str = "period_start",
+        initial_capital: float = 10_000.0,
+        tx_cost_bps: float = 0.0,
+        rf_override: Optional[float] = None,
     ) -> dict[str, Any]:
         """Dual-axis macro overlay when either Leg A or Leg B is a FRED:* series."""
         if self.fred is None:
@@ -745,8 +718,8 @@ class CompareService:
             df = pd.DataFrame({"a": fred_s.reindex(idx).ffill(), "b": other_s.reindex(idx).ffill()}).dropna()
             if not fred_on_left:
                 df = df.rename(columns={"a": "b", "b": "a"})
-            level_corr = _pearson_corr(df["a"], df["b"])
-            chg_corr = _pearson_corr(df["a"].diff().dropna(), df["b"].diff().dropna())
+            level_corr = pearson_corr(df["a"], df["b"], min_obs=5)
+            chg_corr = pearson_corr(df["a"].diff().dropna(), df["b"].diff().dropna(), min_obs=5)
             series = [
                 {
                     "date": str(dt),
@@ -768,18 +741,28 @@ class CompareService:
                 "chart_mode": "dual_axis",
                 "window": window,
                 "rebalance": rebalance,
+                "methodology": "macro_level_overlay",
                 "fx_mode": "local",
                 "start_date": series[0]["date"],
                 "end_date": series[-1]["date"],
                 "as_of": series[-1]["date"],
                 "sessions": len(series),
+                "provenance": make_provenance(
+                    source="fred",
+                    observation_date=series[-1]["date"],
+                    currency=None,
+                    unit=fred_data.get("display_unit", ""),
+                    methodology="macro_level",
+                    actual_observations=len(series),
+                    freshness="fresh",
+                ),
                 "left": {**spec_a, "unit": fred_data.get("display_unit", ""), "latest": series[-1]["a_value"], "currencies": [], "missing_tickers": [], "return_basis": "macro_series", "ending_value_10k": series[-1]["a_value"], "risk": {}, "constituents": []},
                 "right": {**spec_b, "unit": other_fred.get("display_unit", ""), "latest": series[-1]["b_value"], "currencies": [], "missing_tickers": [], "return_basis": "macro_series", "ending_value_10k": series[-1]["b_value"], "risk": {}, "constituents": []},
                 "mixed_currency": False,
                 "mixed_currency_disclosure": None,
                 "currencies": [],
                 "correlation": {"pearson": level_corr, "spearman": chg_corr},
-                "verdict": f"Dual-axis macro overlay over {window}: {spec_a['label']} ({series[-1]['a_value']}) vs. {spec_b['label']} ({series[-1]['b_value']}); level correlation {level_corr if level_corr is not None else '—'}, change correlation {chg_corr if chg_corr is not None else '—'}.",
+                "verdict": f"Dual-axis macro overlay over {window}: {spec_a['label']} ({series[-1]['a_value']}) vs. {spec_b['label']} ({series[-1]['b_value']}); level correlation {level_corr if level_corr is not None else '—'}, change correlation {chg_corr if chg_corr is not None else '—'}. Correlation does not imply causation.",
                 "horizons": [],
                 "big_move_stress": {"sample_size": 0, "on_a_biggest_up_days": None, "on_a_biggest_down_days": None},
                 "macro_regime": None,
@@ -789,41 +772,41 @@ class CompareService:
             }
 
         # Case 2: Equity/Theme/Basket vs FRED:* macro series
-        (price_frame, charts_by_sym, _), rf_rate = await asyncio.gather(
+        (price_frame, charts_by_sym, basis_by_sym, cov_by_sym, fx_results), (rf_rate, rf_source) = await asyncio.gather(
             self._fetch_equity_price_frame(other_spec["tickers"], window=window, fx_mode=fx_mode),
-            self._fetch_risk_free_rate(),
+            self._fetch_risk_free_rate(rf_override=rf_override),
         )
         sessions = WINDOW_SESSIONS[window]
         avail = [t for t in other_spec["tickers"] if t in price_frame.columns]
         aligned_eq = price_frame[avail].dropna()
         window_df = aligned_eq if window == "MAX" else aligned_eq.tail(sessions + 1)
 
-        _, eq_win, const_eq, curr_eq, missing_eq, basis_eq = self._build_leg_stats(
-            other_spec, price_frame, charts_by_sym, window_df, rebalance
+        _, eq_win, const_eq, curr_eq, missing_eq, basis_eq, cov_eq, conc_eq = self._build_leg_stats(
+            other_spec, price_frame, charts_by_sym, basis_by_sym, cov_by_sym, fx_results, window_df, rebalance,
+            initial_capital=initial_capital, tx_cost_bps=tx_cost_bps, methodology=methodology,
         )
-        eq_10k = (eq_win / float(eq_win.iloc[0])) * 10_000.0
-        eq_ret = ((eq_10k / 10_000.0) - 1.0) * 100.0
-        eq_dd = ((eq_10k / eq_10k.cummax()) - 1.0) * 100.0
+        eq_cap = (eq_win.portfolio_values / float(eq_win.portfolio_values.iloc[0])) * initial_capital
+        eq_ret = ((eq_cap / initial_capital) - 1.0) * 100.0
+        eq_dd = ((eq_cap / eq_cap.cummax()) - 1.0) * 100.0
 
-        # Align FRED series onto equity trading dates using forward-fill without distorting equity dates
-        combined_idx = sorted(set(eq_10k.index) | set(fred_s.index))
-        fred_ffill = fred_s.reindex(combined_idx).ffill().reindex(eq_10k.index).dropna()
-        common_dates = eq_10k.index.intersection(fred_ffill.index)
+        # Align FRED series onto equity trading dates using causal forward-fill ONLY
+        combined_idx = sorted(set(eq_cap.index) | set(fred_s.index))
+        fred_ffill = fred_s.reindex(combined_idx).ffill().reindex(eq_cap.index).dropna()
+        common_dates = eq_cap.index.intersection(fred_ffill.index)
         if len(common_dates) < 3:
             raise HTTPException(status_code=400, detail="Insufficient overlapping dates between equity and FRED macro series.")
 
-        eq_10k = eq_10k.loc[common_dates]
+        eq_cap = eq_cap.loc[common_dates]
         eq_ret = eq_ret.loc[common_dates]
         eq_dd = eq_dd.loc[common_dates]
         fred_aligned = fred_ffill.loc[common_dates]
 
-        level_corr = _pearson_corr(eq_10k, fred_aligned)
-        # Change-based regime correlation (weekly/monthly steps where FRED actually changes)
+        level_corr = pearson_corr(eq_cap, fred_aligned, min_obs=5)
         fred_changes = fred_aligned.diff().dropna()
         non_zero_chg = fred_changes[fred_changes != 0]
-        eq_pct_on_chg = eq_10k.pct_change().reindex(non_zero_chg.index).dropna()
+        eq_pct_on_chg = eq_cap.pct_change().reindex(non_zero_chg.index).dropna()
         non_zero_chg = non_zero_chg.reindex(eq_pct_on_chg.index)
-        change_corr = _spearman_corr(eq_pct_on_chg, non_zero_chg)
+        change_corr = spearman_corr(eq_pct_on_chg, non_zero_chg, min_obs=5)
 
         rising_mask = non_zero_chg > 0
         falling_mask = non_zero_chg < 0
@@ -834,12 +817,14 @@ class CompareService:
             round(float(eq_pct_on_chg[falling_mask].mean()) * 100.0, 2) if int(falling_mask.sum()) >= 2 else None
         )
 
-        eq_risk = compute_risk_metrics(eq_10k, risk_free_annual=rf_rate)
+        eq_risk = _analytics_compute_risk_metrics(
+            eq_cap, rf_override_annual=rf_rate, rf_source_label=rf_source, allow_small_sample=False
+        ).to_dict()
 
         series = []
         for dt in common_dates:
             dt_s = str(dt)
-            eq_val = round(float(eq_10k.loc[dt]), 2)
+            eq_val = round(float(eq_cap.loc[dt]), 2)
             eq_r = round(float(eq_ret.loc[dt]), 2)
             eq_d = round(float(eq_dd.loc[dt]), 2)
             f_val = round(float(fred_aligned.loc[dt]), 3)
@@ -860,13 +845,18 @@ class CompareService:
                 }
             )
 
+        eq_fx_results = [fx_results[t] for t in avail if t in fx_results]
+        actual_fx_mode, unconverted, fx_disclosure = resolve_basket_fx_status(fx_mode, eq_fx_results)
+
         eq_leg = {
             **other_spec,
             "currencies": curr_eq,
             "missing_tickers": missing_eq,
             "return_basis": basis_eq,
-            "ending_value_10k": round(float(eq_10k.iloc[-1]), 2),
+            "adjustment_coverage_pct": cov_eq,
+            "ending_value_10k": round(float(eq_cap.iloc[-1]), 2),
             "risk": eq_risk,
+            "concentration": conc_eq,
             "constituents": const_eq if other_spec["kind"] != "ticker" else [],
             "unit": "$",
         }
@@ -898,10 +888,13 @@ class CompareService:
             "avg_equity_when_macro_falls_pct": avg_eq_when_fred_falls,
             "rising_observations": int(rising_mask.sum()),
             "falling_observations": int(falling_mask.sum()),
+            "disclosure": "Macro series represents a non-investable level/rate; correlation does not imply causation.",
         }
 
+        eq_tot = eq_risk.get("total_return_pct")
+        eq_tot_str = f"{eq_tot:+.2f}%" if eq_tot is not None else "—"
         verdict = (
-            f"Dual-axis macro overlay ({window}): {other_spec['label']} returned {eq_risk.get('total_return_pct', 0):+.2f}% "
+            f"Dual-axis macro overlay ({window}): {other_spec['label']} returned {eq_tot_str} "
             f"while {fred_spec['label']} moved from {macro_regime['fred_start']}{macro_regime['fred_unit']} "
             f"to {macro_regime['fred_end']}{macro_regime['fred_unit']}. "
             f"Level correlation was {level_corr if level_corr is not None else '—'} "
@@ -919,16 +912,28 @@ class CompareService:
             "chart_mode": "dual_axis",
             "window": window,
             "rebalance": rebalance,
-            "fx_mode": "local",
-            "risk_free_rate_pct": round(rf_rate * 100.0, 2),
+            "methodology": methodology,
+            "fx_mode": actual_fx_mode,
+            "unconverted_tickers": unconverted,
+            "risk_free_rate_pct": round(rf_rate * 100.0, 2) if rf_rate is not None else None,
+            "risk_free_source": rf_source,
             "start_date": series[0]["date"],
             "end_date": series[-1]["date"],
             "as_of": series[-1]["date"],
             "sessions": len(series),
+            "provenance": make_provenance(
+                source="market_data,fred",
+                observation_date=series[-1]["date"],
+                currency="USD" if actual_fx_mode == "usd" else None,
+                unit="dual_axis",
+                methodology="macro_overlay",
+                actual_observations=len(series),
+                freshness="live",
+            ),
             "left": left_leg,
             "right": right_leg,
-            "mixed_currency": False,
-            "mixed_currency_disclosure": None,
+            "mixed_currency": len(curr_eq) > 1,
+            "mixed_currency_disclosure": fx_disclosure,
             "currencies": curr_eq,
             "correlation": {"pearson": level_corr, "spearman": change_corr},
             "verdict": verdict,

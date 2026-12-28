@@ -470,3 +470,66 @@ export interface SavedBasket {
 }
 
 export type TearsheetSectionTarget = "overview" | "financials" | "filings" | "news";
+
+export interface DataProvenance {
+  source: string;
+  observation_date: string | null;
+  retrieved_at: string;
+  currency: string | null;
+  unit: string;
+  methodology: string;
+  coverage_pct: number | null;
+  expected_observations: number | null;
+  actual_observations: number | null;
+  freshness: "live" | "fresh" | "stale_while_revalidate" | "cached_fallback" | "unavailable";
+  missing_or_fallback: string | null;
+}
+
+export interface DiagnosticIntegration {
+  id: string;
+  name: string;
+  requires_key: boolean;
+  configured: boolean;
+  status: string;
+  notes: string;
+}
+
+export interface DiagnosticsResponse {
+  version: string;
+  generated_at: string;
+  env: string;
+  integrations: DiagnosticIntegration[];
+  configured_count: number;
+  total_count: number;
+}
+
+export interface ScenarioFactorResult {
+  factor: string;
+  label: string;
+  symbol: string;
+  unit: string;
+  shock: number;
+  beta: number;
+  std_error: number;
+  t_stat: number | null;
+  impact_pct: number;
+  impact_usd: number;
+}
+
+export interface ScenarioAnalyzeResponse {
+  target: { id: string; label: string; kind: string; tickers: string[] };
+  window: string;
+  status: "ok" | "unavailable";
+  reason?: string;
+  sample_size?: number;
+  r_squared?: number;
+  adj_r_squared?: number;
+  estimated_impact_pct: number | null;
+  estimated_impact_usd: number | null;
+  uncertainty_range_pct: { low_95: number; high_95: number } | null;
+  factors: ScenarioFactorResult[];
+  limitations?: string[];
+  disclosure: string;
+  provenance?: DataProvenance;
+}
+

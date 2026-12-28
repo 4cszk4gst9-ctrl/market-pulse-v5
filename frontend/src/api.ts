@@ -130,9 +130,66 @@ export function fetchCompare(
   left: string,
   right: string,
   window: string,
-  rebalance: "drift" | "monthly" = "drift",
-  fx: "local" | "usd" = "local"
+  rebalance: "drift" | "monthly" | "quarterly" | "annual" = "drift",
+  fx: "local" | "usd" = "local",
+  options?: {
+    methodology?: "period_start" | "continuous_strategy";
+    initialCapital?: number;
+    txCostBps?: number;
+    rfOverride?: number;
+  }
 ): Promise<CompareResponse> {
   const qs = new URLSearchParams({ left, right, window, rebalance, fx });
+  if (options?.methodology) qs.set("methodology", options.methodology);
+  if (options?.initialCapital) qs.set("initial_capital", String(options.initialCapital));
+  if (options?.txCostBps !== undefined) qs.set("tx_cost_bps", String(options.txCostBps));
+  if (options?.rfOverride !== undefined) qs.set("rf_override", String(options.rfOverride));
   return requestJson(`/api/compare?${qs.toString()}`);
 }
+
+export function getCompareCsvUrl(
+  left: string,
+  right: string,
+  window: string,
+  rebalance: "drift" | "monthly" | "quarterly" | "annual" = "drift",
+  fx: "local" | "usd" = "local"
+): string {
+  const qs = new URLSearchParams({ left, right, window, rebalance, fx, format: "csv" });
+  return `/api/compare?${qs.toString()}`;
+}
+
+export function fetchDiagnostics(): Promise<import("./types").DiagnosticsResponse> {
+  return requestJson("/api/diagnostics");
+}
+
+export function fetchResearchOverview(symbol: string): Promise<Record<string, unknown>> {
+  return requestJson(`/api/research/${encodeURIComponent(symbol.trim().toUpperCase())}/overview`);
+}
+
+export function fetchResearchFinancials(
+  symbol: string,
+  period: "annual" | "quarterly" | "ttm" = "annual"
+): Promise<Record<string, unknown>> {
+  return requestJson(`/api/research/${encodeURIComponent(symbol.trim().toUpperCase())}/financials?period=${period}`);
+}
+
+export function fetchResearchValuation(symbol: string): Promise<Record<string, unknown>> {
+  return requestJson(`/api/research/${encodeURIComponent(symbol.trim().toUpperCase())}/valuation`);
+}
+
+export function fetchResearchPeers(symbols: string[]): Promise<Record<string, unknown>> {
+  return requestJson(`/api/research/peers?symbols=${encodeURIComponent(symbols.join(","))}`);
+}
+
+export function analyzeScenario(payload: {
+  target: string;
+  window?: string;
+  initial_capital?: number;
+  shocks: Record<string, number>;
+}): Promise<import("./types").ScenarioAnalyzeResponse> {
+  return requestJson("/api/scenarios/analyze", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+

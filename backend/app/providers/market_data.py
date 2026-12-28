@@ -340,6 +340,7 @@ class MarketDataProvider:
         volumes = quotes.get("volume") or []
 
         by_date: dict[str, dict[str, Any]] = {}
+        adjusted_count = 0
         for idx, ts in enumerate(timestamps):
             c = _safe_float(closes[idx] if idx < len(closes) else None)
             if c is None or c <= 0:
@@ -350,17 +351,26 @@ class MarketDataProvider:
             l = _safe_float(lows[idx] if idx < len(lows) else None)
             v = _safe_float(volumes[idx] if idx < len(volumes) else None)
             adj = _safe_float(adjclose_list[idx] if idx < len(adjclose_list) else None)
+            if adj is not None and adj > 0:
+                adjusted_count += 1
             by_date[dt] = {
                 "date": dt,
                 "open": round(o * pence_scale, 4) if o is not None else None,
                 "high": round(h * pence_scale, 4) if h is not None else None,
                 "low": round(l * pence_scale, 4) if l is not None else None,
                 "close": round(c * pence_scale, 4),
-                "adj_close": round((adj if adj is not None else c) * pence_scale, 4),
+                "adj_close": round(adj * pence_scale, 4) if (adj is not None and adj > 0) else None,
                 "volume": int(v) if v is not None else None,
             }
 
         history = [by_date[d] for d in sorted(by_date.keys())]
+        adj_coverage_pct = round((adjusted_count / len(history)) * 100.0, 2) if history else 0.0
+        if history and adjusted_count == len(history):
+            return_basis = "total_return"
+        elif adjusted_count > 0:
+            return_basis = "mixed"
+        else:
+            return_basis = "raw_close"
 
         price = _safe_float(meta.get("regularMarketPrice"))
         if price is not None:
@@ -422,6 +432,9 @@ class MarketDataProvider:
             "fifty_two_week_low": low_52w,
             "volume": int(meta["regularMarketVolume"]) if _safe_float(meta.get("regularMarketVolume")) is not None else None,
             "returns": returns,
+            "return_basis": return_basis,
+            "adjustment_coverage_pct": adj_coverage_pct,
+            "exchange_timezone": str(meta.get("exchangeTimezoneName") or ""),
             "history": history,
             "source": source,
             "as_of": history[-1]["date"] if history else datetime.now(timezone.utc).strftime("%Y-%m-%d"),
@@ -467,7 +480,7 @@ class MarketDataProvider:
                         "high": _safe_float(row.get("high")),
                         "low": _safe_float(row.get("low")),
                         "close": round(c, 4),
-                        "adj_close": round(c, 4),
+                        "adj_close": None,
                         "volume": int(_safe_float(row.get("volume")) or 0) or None,
                     }
                 )
@@ -525,7 +538,7 @@ class MarketDataProvider:
                         "high": _safe_float(row.get("High")),
                         "low": _safe_float(row.get("Low")),
                         "close": round(c, 4),
-                        "adj_close": round(c, 4),
+                        "adj_close": None,
                         "volume": int(_safe_float(row.get("Volume")) or 0) or None,
                     }
                 )

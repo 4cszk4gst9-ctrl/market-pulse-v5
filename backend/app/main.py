@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import hmac
+import io
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,11 +13,12 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .cache import TieredCacheStore
 from .config import Settings, load_settings
 from .db import PulseStore
+from .diagnostics import build_diagnostics
 from .macro_series import list_curated_fred_series
 from .providers.edgar_client import EdgarClient
 from .providers.fred_client import FredClient
@@ -34,6 +37,8 @@ from .security import (
 from .services.compare_service import CompareService
 from .services.macro_service import MacroService
 from .services.pulse_service import PulseService
+from .services.research_service import ResearchService
+from .services.scenario_service import ScenarioService
 from .services.tearsheet_service import TearsheetService
 from .services.wire_service import WireService
 from .themes import QUICK_MATCHUPS, THEMES
@@ -43,6 +48,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 class PinLoginRequest(BaseModel):
     pin: str
+
+
+class ScenarioRequest(BaseModel):
+    target: str = Field(..., min_length=1, max_length=256)
+    window: str = Field(default="3Y")
+    initial_capital: float = Field(default=10_000.0, gt=0, le=1e9)
+    shocks: dict[str, float] = Field(default_factory=dict)
 
 
 def _resolve_static_dir(settings: Settings) -> Optional[Path]:
@@ -85,6 +97,8 @@ def create_app(
     macro_service = MacroService(fred, mn_provider)
     wire_service = WireService(tiered_cache, mn_provider, edgar)
     tearsheet_service = TearsheetService(md_provider, mn_provider, edgar=edgar)
+    research_service = ResearchService(md_provider, mn_provider, edgar=edgar)
+    scenario_service = ScenarioService(md_provider)
     compare_service = CompareService(md_provider, fred=fred, macro_news=mn_provider, edgar=edgar)
 
     rate_limiter = SlidingWindowRateLimiter(limit_per_minute=cfg.rate_limit_per_min)
@@ -97,8 +111,8 @@ def create_app(
 
     # Disable OpenAPI/Swagger docs in production (returns 404 on /docs, /redoc, /openapi.json)
     app = FastAPI(
-        title="Market Pulse v6",
-        version="6.0.0",
+        title="Market Pulse v7",
+        version="7.0.0",
         lifespan=lifespan,
         docs_url=None if cfg.is_production else "/docs",
         redoc_url=None if cfg.is_production else "/redoc",
@@ -117,6 +131,8 @@ def create_app(
     app.state.macro_service = macro_service
     app.state.wire_service = wire_service
     app.state.tearsheet_service = tearsheet_service
+    app.state.research_service = research_service
+    app.state.scenario_service = scenario_service
     app.state.compare_service = compare_service
     app.state.rate_limiter = rate_limiter
     app.state.pin_gate = pin_gate
@@ -259,6 +275,10 @@ def create_app(
         quotes = await tearsheet_service.get_batch_quotes(validated, include_earnings=include_earnings)
         return {"quotes": quotes}
 
+    @app.get("/api/diagnostics")
+    async def get_diagnostics():
+        return build_diagnostics(cfg)
+
     @app.get("/api/themes")
     async def get_themes():
         return {
@@ -269,6 +289,11 @@ def create_app(
                     "name": t.name,
                     "short_name": t.short_name,
                     "description": t.description,
+                    "category": t.category,
+                    "criteria": t.criteria,
+                    "pure_play": list(t.pure_play),
+                    "diversified": list(t.diversified),
+                    "survivorship_disclosure": t.survivorship_disclosure,
                     "tickers": list(t.tickers),
                 }
                 for t in THEMES.values()
@@ -277,6 +302,35 @@ def create_app(
             "quick_matchups": QUICK_MATCHUPS,
         }
 
+    @app.post("/api/scenarios/analyze")
+    async def analyze_scenario(body: ScenarioRequest):
+        return await scenario_service.analyze(
+            body.target,
+            body.shocks,
+            window=body.window,
+            initial_capital=body.initial_capital,
+        )
+
+    @app.get("/api/research/peers")
+    async def research_peers(symbols: str = Query(..., min_length=1, max_length=200)):
+        parsed = validate_ticker_list(symbols, max_count=10)
+        return await research_service.get_peers(parsed)
+
+    @app.get("/api/research/{symbol}/overview")
+    async def research_overview(symbol: str):
+        sym = validate_ticker(symbol)
+        return await research_service.get_overview(sym)
+
+    @app.get("/api/research/{symbol}/financials")
+    async def research_financials(symbol: str, period: str = Query(default="annual")):
+        sym = validate_ticker(symbol)
+        return await research_service.get_financials(sym, period=period)
+
+    @app.get("/api/research/{symbol}/valuation")
+    async def research_valuation(symbol: str):
+        sym = validate_ticker(symbol)
+        return await research_service.get_valuation(sym)
+
     @app.get("/api/compare")
     async def compare_targets(
         left: str = Query(..., min_length=1, max_length=256),
@@ -284,8 +338,58 @@ def create_app(
         window: str = Query(default="1Y"),
         rebalance: str = Query(default="drift"),
         fx: str = Query(default="local"),
+        methodology: str = Query(default="period_start"),
+        initial_capital: float = Query(default=10000.0, gt=0, le=1e9),
+        tx_cost_bps: float = Query(default=0.0, ge=0.0, le=1000.0),
+        rf_override: Optional[float] = Query(default=None, ge=-0.2, le=0.5),
+        format: str = Query(default="json"),
     ):
-        return await compare_service.compare(left, right, window=window, rebalance=rebalance, fx=fx)
+        result = await compare_service.compare(
+            left,
+            right,
+            window=window,
+            rebalance=rebalance,
+            fx=fx,
+            methodology=methodology,
+            initial_capital=initial_capital,
+            tx_cost_bps=tx_cost_bps,
+            rf_override=rf_override,
+        )
+        if format.strip().lower() == "csv":
+            buf = io.StringIO()
+            buf.write("\ufeff")  # UTF-8 BOM for Excel compatibility
+            writer = csv.writer(buf)
+            writer.writerow([
+                "date",
+                "left_growth",
+                "right_growth",
+                "left_return_pct",
+                "right_return_pct",
+                "spread_pct",
+                "relative_ratio",
+                "left_drawdown_pct",
+                "right_drawdown_pct",
+                "rolling_corr_60d",
+            ])
+            for row in result.get("series") or []:
+                writer.writerow([
+                    row.get("date"),
+                    row.get("a_growth_10k"),
+                    row.get("b_growth_10k"),
+                    row.get("a_return_pct"),
+                    row.get("b_return_pct"),
+                    row.get("spread_pct"),
+                    row.get("relative_ratio"),
+                    row.get("a_drawdown_pct"),
+                    row.get("b_drawdown_pct"),
+                    row.get("rolling_corr_60d"),
+                ])
+            return Response(
+                content=buf.getvalue(),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="market-pulse-compare.csv"'},
+            )
+        return result
 
     # Always return JSON 404 on unknown /api/* routes (never SPA index.html)
     @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])

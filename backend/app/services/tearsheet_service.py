@@ -79,13 +79,13 @@ class TearsheetService:
                     vol_1y_pct = round(std, 2)
 
         returns = chart.get("returns") or {}
-        alpha_1y_vs_spy: Optional[float] = None
+        excess_ret_1y_vs_spy: Optional[float] = None
         spy_map: dict[str, float] = {}
         if isinstance(spy_chart, dict) and spy_chart.get("history"):
             spy_map = {b["date"]: float(b["close"]) for b in spy_chart["history"] if b.get("close")}
             spy_1y = (spy_chart.get("returns") or {}).get("1Y")
             if returns.get("1Y") is not None and spy_1y is not None:
-                alpha_1y_vs_spy = round(float(returns["1Y"]) - float(spy_1y), 2)
+                excess_ret_1y_vs_spy = round(float(returns["1Y"]) - float(spy_1y), 2)
 
         series = [
             {
@@ -113,6 +113,8 @@ class TearsheetService:
             "change_pct": chart.get("change_pct"),
             "as_of": chart.get("as_of"),
             "source": chart.get("source"),
+            "return_basis": chart.get("return_basis") or "raw_close",
+            "adjustment_coverage_pct": chart.get("adjustment_coverage_pct"),
             "returns": returns,
             "range_52w": {
                 "low": low_52w,
@@ -126,7 +128,8 @@ class TearsheetService:
             "fundamentals": {
                 **fundamentals,
                 "vol_1y_pct": vol_1y_pct,
-                "alpha_1y_vs_spy_pct": alpha_1y_vs_spy,
+                "excess_return_1y_vs_spy_pct": excess_ret_1y_vs_spy,
+                "alpha_1y_vs_spy_pct": excess_ret_1y_vs_spy,
             },
             "history": series,
             "news": news,

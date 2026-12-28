@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import time
@@ -150,8 +151,8 @@ def parse_target_spec(raw: str) -> dict:
                     w_val = float(parts[1])
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=f"Invalid weight '{parts[1]}' for '{sym}'.") from exc
-                if w_val <= 0 or w_val > 10000:
-                    raise HTTPException(status_code=400, detail=f"Weight for '{sym}' must be positive.")
+                if not math.isfinite(w_val) or w_val <= 0 or w_val > 10000:
+                    raise HTTPException(status_code=400, detail=f"Weight for '{sym}' must be a positive finite number.")
                 any_explicit_weight = True
             else:
                 sym = validate_ticker(item)
@@ -179,8 +180,10 @@ def parse_target_spec(raw: str) -> dict:
                 for t in unspecified:
                     raw_weights[t] = fill
             total_w = sum(float(raw_weights[t] or 0.0) for t in seen)
+            if not math.isfinite(total_w) or total_w <= 0:
+                raise HTTPException(status_code=400, detail="Custom basket weights must sum to a positive finite number.")
             norm_weights = {t: float(raw_weights[t] or 0.0) / total_w for t in seen}
-            canonical = "BASKET:" + ",".join(f"{t}:{round(norm_weights[t] * 100, 1):g}" for t in seen)
+            canonical = "BASKET:" + ",".join(f"{t}:{round(norm_weights[t] * 100, 4):g}" for t in seen)
             label = f"Weighted ({', '.join(seen[:3])}{'…' if len(seen) > 3 else ''})"
             full_name = f"Weighted Custom Basket ({len(seen)} holdings)"
         else:
