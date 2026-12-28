@@ -111,23 +111,6 @@ class FredClient:
         if win not in WINDOW_DAYS:
             win = "5Y"
 
-        if not self.configured:
-            return {
-                **meta,
-                "window": win,
-                "configured": False,
-                "status": "unconfigured",
-                "degraded_reason": "Set FRED_API_KEY to enable live Federal Reserve Economic Data series.",
-                "observations": [],
-                "latest": None,
-                "prior": None,
-                "delta": None,
-                "as_of": None,
-                "source": "fred_unconfigured",
-                "cache_status": "unconfigured",
-                "age_seconds": 0,
-            }
-
         ttl = TTL_MACRO_DAILY if meta["frequency"] in ("daily", "weekly") else TTL_MACRO_LOW_FREQ
         # For YoY (pc1), fetch an extra ~400 days so FRED can compute early observations cleanly
         extra_days = 400 if meta["units"] == "pc1" else 40
@@ -135,7 +118,7 @@ class FredClient:
         start_dt = (date.today() - timedelta(days=days_back + extra_days)).isoformat() if win != "MAX" else "1970-01-01"
         cutoff_dt = (date.today() - timedelta(days=days_back)).isoformat() if win != "MAX" else "1900-01-01"
 
-        cache_key = f"fred:{meta['fred_id']}:{meta['units']}:{frequency or 'native'}:{win}"
+        cache_key = f"fred81:{self.configured}:{meta['fred_id']}:{meta['units']}:{frequency or 'native'}:{win}"
 
         async def _live_fetch() -> dict[str, Any]:
             params: dict[str, Any] = {
@@ -148,13 +131,27 @@ class FredClient:
                 params["frequency"] = frequency
 
             status, data = await self._request_json("/series/observations", params)
+            source="fred"
+            if (status!=200 or not isinstance(data,dict) or not data.get("observations")) and not frequency:
+                from .public_data import parse_csv
+                await self._limiter.acquire()
+                try:
+                    code,text=await self.http.get_text("https://fred.stlouisfed.org/graph/fredgraph.csv",
+                        params={"id":meta["fred_id"]},use_curl=True,timeout=8)
+                    obs=parse_csv(text,meta) if code==200 else []
+                    if obs:
+                        data={"observations":obs}
+                        status=200
+                        source="fred_public_csv"
+                except Exception:
+                    logger.warning("No public observations for %s",meta["fred_id"])
             if status != 200 or not isinstance(data, dict):
                 return {
                     **meta,
                     "window": win,
-                    "configured": True,
-                    "status": "degraded",
-                    "degraded_reason": f"FRED upstream returned HTTP {status}.",
+                    "configured": self.configured,
+                    "status": "degraded" if self.configured else "unconfigured",
+                    "degraded_reason": "Public history unavailable. Check the server FRED_API_KEY or retry later.",
                     "observations": [],
                     "latest": None,
                     "prior": None,
@@ -165,11 +162,10 @@ class FredClient:
 
             all_obs = parse_fred_observations(
                 data.get("observations") or [],
-                scale_divisor=meta["scale_divisor"],
+                scale_divisor=1 if meta["units"] in ("pc1","pch") else meta["scale_divisor"],
             )
             trimmed = [o for o in all_obs if o["date"] >= cutoff_dt]
-            if not trimmed and all_obs:
-                trimmed = all_obs[-60:]
+
 
             latest = trimmed[-1]["value"] if trimmed else None
             prior = trimmed[-2]["value"] if len(trimmed) >= 2 else None
@@ -179,7 +175,7 @@ class FredClient:
             return {
                 **meta,
                 "window": win,
-                "configured": True,
+                "configured": self.configured,
                 "status": "ok" if trimmed else "empty",
                 "degraded_reason": None,
                 "observations": trimmed,
@@ -187,7 +183,7 @@ class FredClient:
                 "prior": prior,
                 "delta": delta,
                 "as_of": as_of,
-                "source": "fred",
+                "source": source,
             }
 
         payload, cache_status, age_s = await self.cache_store.get_or_fetch(
@@ -221,7 +217,7 @@ class FredClient:
                     "name": str(s.get("title") or sid),
                     "frequency": str(s.get("frequency_short") or ""),
                     "units": str(s.get("units_short") or ""),
-                    "source": "fred",
+                    "source": source,
                 }
             )
         return out

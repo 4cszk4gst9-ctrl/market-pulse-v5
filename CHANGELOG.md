@@ -1,3 +1,6 @@
+# v8.2
+Optional FMP profiles, connection probes, private local launcher and free-tier setup. Version 8.1 added Yahoo USD statement fallback, public FRED CSV retrieval and peer quotes.
+
 # v8 changes
 
 Research, peer screen, scenario analysis, macro history, diagnostics, expanded global coverage, portfolio controls and regression tests. Mixed adjustments fall back to consistent raw prices. HYG shocks now require hyg_return_pct. The private deployment helper expects explicit service settings. See README.md.

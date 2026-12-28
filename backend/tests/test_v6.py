@@ -66,6 +66,8 @@ async def test_fred_graceful_degradation_when_unconfigured(tmp_path):
     cfg = Settings(db_path=str(tmp_path / "fred_unconf.db"), fred_api_key="")
     cache = TieredCacheStore(cfg.db_path)
     fred = FredClient(AsyncHTTPClient(), cfg, cache)
+    from unittest.mock import AsyncMock
+    fred.http.get_text = AsyncMock(return_value=(503,""))
     res = await fred.fetch_series("FRED:CPI_YOY")
     assert res["configured"] is False
     assert res["status"] == "unconfigured"

@@ -118,7 +118,7 @@ class MacroService:
             "degraded_reason": (
                 None
                 if self.fred.configured
-                else "FRED_API_KEY is not set — showing live zero-key U.S. Treasury Yield Curve & Fiscal Data. Add FRED_API_KEY to unlock live Fed Funds, Core PCE, CPI, Payrolls & HY OAS."
+                else "Using public FRED files where available. Missing series may require FRED_API_KEY."
             ),
             "yield_curve": curve,
             "scorecard": scorecard,

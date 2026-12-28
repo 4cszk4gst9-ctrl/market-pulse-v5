@@ -22,8 +22,8 @@ def test_eight_macro_domains_populated_and_debt_distinguished():
     assert FRED_SERIES["GFDEBTN"].fred_id != FRED_SERIES["FYGFDPUN"].fred_id
 
 
-def test_diagnostics_reports_all_7_integrations_without_secret_leaks():
-    """GET /api/diagnostics reports all 7 integrations and never leaks secret values."""
+def test_diagnostics_reports_all_8_integrations_without_secret_leaks():
+    """GET /api/diagnostics reports all 8 integrations and never leaks secret values."""
     secret_fred = "super_secret_fred_key_98765"
     secret_gemini = "super_secret_gemini_key_54321"
     settings = Settings(
@@ -45,8 +45,8 @@ def test_diagnostics_reports_all_7_integrations_without_secret_leaks():
     assert secret_gemini not in raw
 
     data = resp.json()
-    assert data["version"] == "8.0.0"
-    assert data["total_count"] == 7
+    assert data["version"] == "8.2.0"
+    assert data["total_count"] == 8
     by_id = {i["id"]: i for i in data["integrations"]}
     assert by_id["yahoo_finance"]["configured"] is True
     assert by_id["us_treasury"]["configured"] is True

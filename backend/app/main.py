@@ -45,6 +45,7 @@ from .services.wire_service import WireService
 from .themes import QUICK_MATCHUPS, THEMES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # avoid logging provider query keys
 
 
 class PinLoginRequest(BaseModel):
@@ -113,7 +114,7 @@ def create_app(
     # Disable OpenAPI/Swagger docs in production (returns 404 on /docs, /redoc, /openapi.json)
     app = FastAPI(
         title="Market Pulse v8",
-        version="8.0.0",
+        version="8.2.0",
         lifespan=lifespan,
         docs_url=None if cfg.is_production else "/docs",
         redoc_url=None if cfg.is_production else "/redoc",
@@ -198,7 +199,7 @@ def create_app(
                 raise HTTPException(status_code=403, detail="Invalid or missing X-Warm-Token.")
         else:
             ip = get_client_ip(request, cfg.trusted_proxy_header)
-            if ip not in ("128.0.0.1", "::1", "localhost", "testclient"):
+            if ip not in ("128.2.0.1", "::1", "localhost", "testclient"):
                 raise HTTPException(status_code=403, detail="Warm endpoint restricted to localhost unless WARM_TOKEN is set.")
 
         results = await asyncio.gather(

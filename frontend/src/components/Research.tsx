@@ -9,7 +9,10 @@ type Row = Record<string, unknown>;
 type Page = "research" | "screen" | "scenario" | "sources" | "macro";
 const fields = [
   "symbol",
-  "as_of",
+  "quote_date",
+  "price",
+  "change_pct",
+  "return_1m_pct",
   "market_cap",
   "ttm_revenue",
   "operating_margin_pct",
@@ -22,6 +25,10 @@ const fields = [
   "pe_trailing",
   "p_to_fcf",
   "fcf_yield_pct",
+  "currency",
+  "as_of",
+  "cap_basis",
+  "financial_source",
   "error",
 ];
 const metrics =
@@ -87,7 +94,7 @@ function Stats({ row }: { row: Row }) {
   );
 }
 function Peers({ rows }: { rows: Row[] }) {
-  const [sort, set] = useState("market_cap"),
+  const [sort, set] = useState("change_pct"),
     [floor, min] = useState("");
   const filtered = rows
     .filter(
@@ -110,7 +117,7 @@ function Peers({ rows }: { rows: Row[] }) {
               min("");
             }}
           >
-            {fields.slice(2, -1).map((k) => (
+            {fields.slice(2, fields.indexOf("currency")).map((k) => (
               <option key={k} value={k}>
                 {label(k)}
               </option>
@@ -130,7 +137,19 @@ function Peers({ rows }: { rows: Row[] }) {
         {filtered.length} of {rows.length} submitted companies · USD financials
         where available · Missing values are excluded when filtering.
       </p>
-      <Table keys={fields} rows={filtered} />
+      <p>
+        Prices use listing currency. Market cap estimates use the latest
+        available ordinary share count. Provider revenue may be derived from
+        gross profit plus cost of revenue.
+      </p>
+      {filtered.length === 0 ? (
+        <p>No matches. Clear the minimum or try another metric.</p>
+      ) : (
+        <Table
+          keys={fields.filter((k) => filtered.some((row) => row[k] != null))}
+          rows={filtered}
+        />
+      )}
     </>
   );
 }
@@ -197,8 +216,8 @@ export default function Research({
           </div>
           <History series={series} />
           <p>
-            Select a series to compare with SPY. Historical series require FRED
-            access.
+            Select a series to compare with SPY. Public FRED files are used when
+            the API is unavailable.
           </p>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {series.map((s) => (
@@ -247,13 +266,13 @@ export default function Research({
                 );
               } else {
                 const [overview, financials, valuation] = await Promise.all([
-                  api.fetchResearchOverview(target),
+                  api.fetchResearchOverview(target).catch(()=>({symbol:target,name:"Quote unavailable"})),
                   api.fetchResearchFinancials(
                     target,
                     period,
                     String(f.get("cutoff") || ""),
-                  ),
-                  api.fetchResearchValuation(target),
+                  ).catch(()=>({rows:[],degraded_reason:"Statement request failed. Retry or check Connections."})),
+                  api.fetchResearchValuation(target).catch(()=>({multiples:{},cap_basis:"Valuation unavailable"})),
                 ]);
                 setC({ overview, financials, valuation, period });
               }
@@ -362,9 +381,16 @@ export default function Research({
             </button>
           </article>
           <Filings symbol={String(company.overview.symbol)} />
-          <h2>SEC statements · {company.period} · USD except per-share data</h2>
+          <h2>
+            {company.financials.source === "yahoo_timeseries"
+              ? "Yahoo Finance statements"
+              : "SEC statements"}{" "}
+            · {company.period} · USD except per-share data
+          </h2>
           <p>
-            Statements reflect filings through{" "}
+            {company.financials.source === "yahoo_timeseries"
+              ? "Provider fallback. Revenue may be derived from gross profit plus cost of revenue. Data through "
+              : "Statements reflect filings through "}
             {String(company.financials.filed_by || "the latest available date")}
             . Quotes, valuation and filing links remain current. A dash
             indicates unavailable data.
@@ -412,6 +438,16 @@ export default function Research({
           )}
           <article>
             <h2>Valuation · trailing 12 months</h2>
+            <p>
+              Market cap · {fmt(company.valuation.cap_basis)} · TTM source{" "}
+              {fmt(company.valuation.origin)}
+            </p>
+            {(company.valuation.multiples as Row).market_cap == null && (
+              <p>
+                Valuation requires a verified USD market cap or recent share
+                count and quote.
+              </p>
+            )}
             <Stats row={company.valuation.multiples as Row} />
             <p>
               Financial period ending{" "}
@@ -509,6 +545,7 @@ function History({ series }: { series: FredSeriesDef[] }) {
           Load history
         </button>
       </form>
+      {data?.source && <p>Source · {data.source}</p>}
       {data &&
         (data.observations.length ? (
           <Table
@@ -553,7 +590,20 @@ function Filings({ symbol }: { symbol: string }) {
             </p>
           ))
         ) : (
-          <p>{result.degraded_reason || "No filings returned"}</p>
+          <p>
+            {result.degraded_reason || "No filings returned"}{" "}
+            <a
+              className="underline"
+              href={
+                "https://www.sec.gov/edgar/browse/?CIK=" +
+                encodeURIComponent(symbol)
+              }
+              target="_blank"
+              rel="noreferrer"
+            >
+              Find {symbol} on SEC.gov
+            </a>
+          </p>
         ))}
     </article>
   );

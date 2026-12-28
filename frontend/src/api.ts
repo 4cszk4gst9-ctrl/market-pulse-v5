@@ -252,6 +252,7 @@ export function analyzeScenario(payload: {
 }
 
 export function fetchMacroHistory(alias: string): Promise<{
+  source?: string;
   observations: { date: string; value: number }[];
   degraded_reason?: string;
 }> {

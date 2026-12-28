@@ -1,4 +1,4 @@
-"""Non-secret integration diagnostics for all 7 Market Pulse v7 data providers."""
+"""Non-secret integration diagnostics for all 8 Market Pulse v8.2 data providers."""
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ from .provenance import utc_now_iso
 def build_diagnostics(settings: Settings) -> dict[str, Any]:
     """Return configuration & status diagnostics for all 7 integrations without exposing any secret values."""
     integrations = [
+        {"id":"fmp","name":"Financial Modeling Prep","requires_key":True,
+         "configured":bool(settings.fmp_api_key),
+         "status":"configured" if settings.fmp_api_key else "unconfigured",
+         "notes":"Optional company profile and market cap fallback. Coverage depends on plan."},
         {
             "id": "yahoo_finance",
             "name": "Yahoo Finance",
@@ -49,7 +53,7 @@ def build_diagnostics(settings: Settings) -> dict[str, Any]:
             "requires_key": True,
             "configured": bool(getattr(settings, "fred_api_key", "")),
             "status": "configured" if getattr(settings, "fred_api_key", "") else "unconfigured",
-            "notes": "Optional 8-domain macro series & historical FRED:* compare overlays.",
+            "notes": "Public CSV fallback enabled. FRED_API_KEY enables the primary API.",
         },
         {
             "id": "sec_edgar",
@@ -57,7 +61,7 @@ def build_diagnostics(settings: Settings) -> dict[str, Any]:
             "requires_key": True,
             "configured": bool(getattr(settings, "sec_identity", "")),
             "status": "configured" if getattr(settings, "sec_identity", "") else "unconfigured",
-            "notes": "Optional live 10Y/20Q/TTM XBRL financials & filings (requires SEC_IDENTITY User-Agent).",
+            "notes": "Provider fallback for supported USD issuers. SEC 10Y/20Q/TTM XBRL financials & filings (requires SEC_IDENTITY User-Agent).",
         },
         {
             "id": "gemini",
@@ -70,7 +74,7 @@ def build_diagnostics(settings: Settings) -> dict[str, Any]:
     ]
 
     return {
-        "version": "8.0.0",
+        "version": "8.2.0",
         "generated_at": utc_now_iso(),
         "env": settings.env,
         "integrations": integrations,

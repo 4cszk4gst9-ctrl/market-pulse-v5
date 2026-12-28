@@ -29,6 +29,7 @@ class Settings:
     twelvedata_api_key: str = field(default_factory=lambda: os.getenv("TWELVEDATA_API_KEY", "").strip())
     finnhub_api_key: str = field(default_factory=lambda: os.getenv("FINNHUB_API_KEY", "").strip())
     fred_api_key: str = field(default_factory=lambda: os.getenv("FRED_API_KEY", "").strip())
+    fmp_api_key: str = field(default_factory=lambda: os.getenv("FMP_API_KEY", "").strip())
     sec_identity: str = field(default_factory=lambda: os.getenv("SEC_IDENTITY", "").strip())
     warm_token: str = field(default_factory=lambda: os.getenv("WARM_TOKEN", "").strip())
 

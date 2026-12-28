@@ -361,7 +361,7 @@ export const App: React.FC = () => {
   if (!authReady) {
     return (
       <div className="flex min-h-[100dvh] items-center justify-center bg-obsidian-950 text-xs text-slate-400">
-        Loading Market Pulse v8…
+        Loading Market Pulse v8.2…
       </div>
     );
   }
@@ -403,7 +403,7 @@ export const App: React.FC = () => {
                       Market Pulse
                     </span>
                     <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
-                      v8
+                      v8.2
                     </span>
                   </div>
                   <p className="hidden text-[11px] text-slate-400 sm:block">

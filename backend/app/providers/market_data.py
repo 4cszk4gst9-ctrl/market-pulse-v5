@@ -268,6 +268,8 @@ class MarketDataProvider:
     def __init__(self, http: AsyncHTTPClient, settings: Settings) -> None:
         self.http = http
         self.settings = settings
+        from .fmp import Profiles
+        self.profiles = Profiles(http,settings.fmp_api_key)
 
     async def fetch_chart(
         self,
@@ -578,6 +580,13 @@ class MarketDataProvider:
             return None
 
     async def fetch_fundamentals(self, symbol: str) -> dict[str, Any]:
+        fund = await self._base_fundamentals(symbol)
+        if not self.settings.fmp_api_key or (fund.get("market_cap") and fund.get("market_cap_currency")):
+            return fund
+        profile = await self.profiles.get(symbol.strip().upper())
+        return {**fund, **profile}
+
+    async def _base_fundamentals(self, symbol: str) -> dict[str, Any]:
         """Best-effort fundamentals (Market Cap, P/E, Dividend Yield, Next Earnings) with clean None fallbacks."""
         sym = symbol.strip().upper()
         cache_key = f"fundamentals:{sym}"

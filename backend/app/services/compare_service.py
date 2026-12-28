@@ -706,10 +706,10 @@ class CompareService:
         other_spec = spec_b if fred_on_left else spec_a
 
         fred_data = await self.fred.fetch_series(fred_spec["id"], window=window, units="auto")
-        if not fred_data.get("configured"):
+        if not fred_data.get("observations") and not fred_data.get("configured"):
             raise HTTPException(
                 status_code=400,
-                detail="FRED_API_KEY is not configured on this server; set FRED_API_KEY to compare against FRED:* macro series.",
+                detail="Public history unavailable for this series. Configure FRED_API_KEY or retry later.",
             )
         fred_obs = fred_data.get("observations") or []
         if len(fred_obs) < 2:

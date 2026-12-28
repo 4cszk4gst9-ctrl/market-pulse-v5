@@ -1,3 +1,6 @@
+# Version 8.2
+For personal free accounts use START-HERE.md and the private local launcher. The older script below is retained for reference.
+
 # Deployment
 
 First test locally using README.md. The supplied URL uses service market-pulse-v5 in us-west1. Verify the project ID and region independently. Deploy to staging first. A Cloud Run build or running service may incur charges.

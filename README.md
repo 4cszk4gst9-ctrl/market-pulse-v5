@@ -1,4 +1,5 @@
-# Market Pulse v8
+# Market Pulse v8.2
+Read START-HERE.md first for the existing deployment and fallback behavior. Public FRED files and Yahoo statements are enabled.
 
 Source upgrade from v7 export eba09bb. Build the React frontend before running FastAPI to serve both on one port.
 
@@ -15,7 +16,7 @@ python -m pytest -q
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8080
 ```
 
-Open http://127.0.0.1:8080. For provider access export environment variables before starting uvicorn. The example environment file documents the names and is not loaded automatically. Alternatively build the Dockerfile at the repository root and run with an environment file outside the build context. See DEPLOY.md.
+Open http://127.0.0.1:8080. For provider access export environment variables before starting uvicorn. The example environment file documents the names and is not loaded automatically. Alternatively build the Dockerfile at the repository root and run with an environment file outside the build context. See START-HERE.md.
 
 ## Workflows
 - Market shows 8 global ETF proxies, sector and regional differences versus SPY in percentage points where observation dates agree, and the mood formula.
@@ -30,4 +31,4 @@ Open http://127.0.0.1:8080. For provider access export environment variables bef
 Run pytest from backend. For the optional offline browser check, build the frontend, install Playwright and its Chromium in your test environment, then run `PYTHONPATH=. python tests/browser_smoke.py` from backend. Set CHROMIUM_PATH if using an existing browser binary. It uses test providers and TestClient, not live feeds.
 
 ## Remaining constraints
-No verified live provider access or cloud rollout. SQLite cache is per instance. Test coverage does not certify every ticker, exchange calendar, corporate action or fiscal period. Raw-close fallback avoids switching bases but does not reconstruct missing adjustments. Recharts triggers a production bundle-size warning. See docs/Market-Pulse-Master-Prompt.md for the implementation brief.
+Public FRED and Yahoo feeds were exercised locally. No cloud rollout or credentialed provider validation. SQLite cache is per instance. Test coverage does not certify every ticker, exchange calendar, corporate action or fiscal period. Raw-close fallback avoids switching bases but does not reconstruct missing adjustments. Recharts triggers a production bundle-size warning. See docs/Market-Pulse-Master-Prompt.md for the implementation brief.

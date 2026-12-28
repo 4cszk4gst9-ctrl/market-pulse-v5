@@ -62,6 +62,8 @@ class FakeMarketDataProvider(MarketDataProvider):
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(AsyncHTTPClient(), settings)
+        from unittest.mock import AsyncMock
+        self.http.get_json = AsyncMock(return_value=(503,None))
         self.fetch_calls = 0
 
     async def fetch_chart(
@@ -159,6 +161,8 @@ class FakeMarketDataProvider(MarketDataProvider):
 class FakeMacroNewsProvider(MacroNewsProvider):
     def __init__(self, settings: Settings) -> None:
         super().__init__(AsyncHTTPClient(), settings)
+        from unittest.mock import AsyncMock
+        self.http.get_json = AsyncMock(return_value=(503,None))
 
     async def fetch_treasury_yields(self) -> dict[str, Any]:
         return {
