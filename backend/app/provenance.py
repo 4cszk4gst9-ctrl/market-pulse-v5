@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
 FreshnessStatus = Literal[
+    "unknown",
     "live",
     "fresh",
     "stale_while_revalidate",

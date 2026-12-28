@@ -199,7 +199,7 @@ class CompareService:
         dict[str, float],
         dict[str, FxConversionResult],
     ]:
-        range_str = "max" if window == "MAX" else ("5y" if window == "5Y" else "3y")
+        range_str = "max" if window == "MAX" else ("10y" if window == "5Y" else "5y" if window == "3Y" else "3y")
 
         async def _fetch(sym: str) -> tuple[str, Optional[dict[str, Any]]]:
             chart = await self.market_data.fetch_chart(sym, range_str=range_str, interval="1d", ttl_seconds=300.0)
@@ -331,10 +331,18 @@ class CompareService:
             initial_capital=initial_capital,
             tx_cost_bps=tx_cost_bps,
             methodology="continuous_strategy",
+            record_daily_frames=methodology == "continuous_strategy",
         )
+        if methodology == "continuous_strategy":
+            positions = full_ledger.daily_position_values.loc[w_sub.index[0]]
+            win_ledger = simulate_portfolio(
+                w_sub, norm_w, opening_weights=(positions / positions.sum()).to_dict(),
+                initial_capital=initial_capital, rebalance=rebalance,
+                tx_cost_bps=tx_cost_bps, methodology=methodology,
+            )
 
         # Build constituent rows from the EXACT reconciled ledger
-        ledger_for_contrib = win_ledger if methodology == "period_start" else full_ledger
+        ledger_for_contrib = win_ledger
         constituents: list[dict[str, Any]] = []
         currencies: list[str] = []
         bases: list[str] = []
@@ -477,14 +485,16 @@ class CompareService:
             raise HTTPException(status_code=400, detail="Insufficient overlapping trading sessions between the two targets.")
 
         sessions = WINDOW_SESSIONS[window]
+        if window != "MAX" and len(aligned_all) <= sessions:
+            raise HTTPException(400, f"{window} requires {sessions} returns. Only {len(aligned_all)-1} available. Choose MAX or a shorter window.")
         window_df = aligned_all if window == "MAX" else aligned_all.tail(sessions + 1)
 
         full_a, win_a, const_a, curr_a, missing_a, basis_a, cov_a, conc_a = self._build_leg_stats(
-            spec_a, price_frame, charts_by_sym, basis_by_sym, cov_by_sym, fx_results, window_df, rebalance,
+            spec_a, aligned_all, charts_by_sym, basis_by_sym, cov_by_sym, fx_results, window_df, rebalance,
             initial_capital=initial_capital, tx_cost_bps=tx_cost_bps, methodology=methodology,
         )
         full_b, win_b, const_b, curr_b, missing_b, basis_b, cov_b, conc_b = self._build_leg_stats(
-            spec_b, price_frame, charts_by_sym, basis_by_sym, cov_by_sym, fx_results, window_df, rebalance,
+            spec_b, aligned_all, charts_by_sym, basis_by_sym, cov_by_sym, fx_results, window_df, rebalance,
             initial_capital=initial_capital, tx_cost_bps=tx_cost_bps, methodology=methodology,
         )
 
@@ -532,10 +542,12 @@ class CompareService:
         # EXACT same period-start series (and specifically the row matching `window` equals the summary total_return_pct).
         # Longer horizons use period-start simulation on that horizon slice of aligned_all!
         horizons = []
-        raw_h_a = compute_horizon_returns(pair_full["a"], horizons=HORIZON_LOOKBACKS, strict_history=False)
-        raw_h_b = compute_horizon_returns(pair_full["b"], horizons=HORIZON_LOOKBACKS, strict_history=False)
+        raw_h_a = compute_horizon_returns(pair_full["a"], horizons=HORIZON_LOOKBACKS, strict_history=True)
+        raw_h_b = compute_horizon_returns(pair_full["b"], horizons=HORIZON_LOOKBACKS, strict_history=True)
 
         for label, lookback in HORIZON_LOOKBACKS:
+            if label == "YTD" and methodology == "period_start" and raw_h_a[label].start_date:
+                lookback = raw_h_a[label].observations - 1
             if methodology == "period_start" and label == window:
                 # Guaranteed exact reconciliation with summary & chart
                 ra = round(float(a_ret.iloc[-1]), 2)
@@ -570,8 +582,8 @@ class CompareService:
         risk_b = _analytics_compute_risk_metrics(
             b_cap, benchmark_returns=a_daily, rf_override_annual=rf_rate, rf_source_label=rf_source, allow_small_sample=False
         ).to_dict()
-        pearson = pearson_corr(a_daily, b_daily, min_obs=5)
-        spearman = spearman_corr(a_daily, b_daily, min_obs=5)
+        pearson = pearson_corr(a_daily, b_daily, min_obs=20)
+        spearman = spearman_corr(a_daily, b_daily, min_obs=20)
         stress = compute_big_move_stress(a_daily, b_daily, top_n=5)
 
         all_fx_results = [fx_results[t] for t in unique_tickers if t in fx_results]
@@ -591,8 +603,8 @@ class CompareService:
 
         verdict = self._build_verdict(spec_a["label"], spec_b["label"], window, risk_a, risk_b, pearson, spearman, stress)
 
-        active_ledger_a = win_a if methodology == "period_start" else full_a
-        active_ledger_b = win_b if methodology == "period_start" else full_b
+        active_ledger_a = win_a
+        active_ledger_b = win_b
 
         provenance = make_provenance(
             source=",".join(sorted({str(charts_by_sym[t].get("source") or "") for t in common_cols if t in charts_by_sym})) or "market_data",
@@ -603,7 +615,7 @@ class CompareService:
             coverage_pct=round((cov_a + cov_b) / 2.0, 2),
             actual_observations=len(chart_series),
             expected_observations=None if window == "MAX" else WINDOW_SESSIONS[window],
-            freshness="live",
+            freshness="unknown",
             missing_or_fallback=(
                 f"Missing tickers: {', '.join(missing_a + missing_b)}" if (missing_a or missing_b)
                 else (f"Unconverted FX: {', '.join(unconverted_tickers)}" if unconverted_tickers else None)
@@ -928,7 +940,7 @@ class CompareService:
                 unit="dual_axis",
                 methodology="macro_overlay",
                 actual_observations=len(series),
-                freshness="live",
+                freshness="unknown",
             ),
             "left": left_leg,
             "right": right_leg,

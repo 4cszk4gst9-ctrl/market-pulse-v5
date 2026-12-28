@@ -11,7 +11,9 @@
   body {
     background-color: #080b11;
     color: #f1f5f9;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-family:
+      -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto,
+      Helvetica, Arial, sans-serif;
     -webkit-tap-highlight-color: transparent;
   }
 }
@@ -74,4 +76,88 @@ dialog.tearsheet-dialog::backdrop {
 
 .safe-bottom {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+.lab {
+  font-size: 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.lab h1 {
+  font-size: 22px;
+  font-weight: 600;
+}
+.lab h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 12px 0;
+}
+.lab p,
+.lab summary {
+  color: #a9b9cf;
+  line-height: 1.6;
+}
+.lab form {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.lab label {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: #b6c5db;
+  max-width: 100%;
+}
+.lab input,
+.lab select,
+.lab button {
+  background: #101724;
+  color: #eef4ff;
+  border: 1px solid #2b3b52;
+  padding: 9px 12px;
+  border-radius: 7px;
+  max-width: 100%;
+  min-width: 0;
+}
+.lab button:hover,
+.lab button[type="submit"] {
+  background: #245ad5;
+}
+.lab button:disabled {
+  opacity: 0.55;
+}
+.lab article {
+  border: 1px solid #223147;
+  background: #0e1420;
+  border-radius: 12px;
+  padding: 16px;
+  min-width: 0;
+  overflow: auto;
+}
+.lab table {
+  width: 100%;
+  font-size: 13px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.lab td,
+.lab th {
+  text-align: right;
+  padding: 10px;
+  border-bottom: 1px solid #202d42;
+}
+.lab th {
+  color: #a9b9cf;
+  font-weight: 500;
+}
+.lab tr > *:first-child {
+  text-align: left;
+  position: sticky;
+  left: 0;
+  background: #0e1420;
+}
+.lab [role="alert"] {
+  color: #fda4af;
 }

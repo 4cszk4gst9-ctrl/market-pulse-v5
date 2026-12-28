@@ -124,6 +124,7 @@ def simulate_portfolio(
     tx_cost_bps: float = 0.0,
     methodology: str = "period_start",
     record_daily_frames: bool = False,
+    opening_weights: Optional[dict[str, float]] = None,
 ) -> LedgerResult:
     """Simulate a weighted basket with an exact holdings-level accounting ledger.
 
@@ -161,7 +162,10 @@ def simulate_portfolio(
     px_matrix = sub.to_numpy(dtype=float)
 
     # Initial holdings at t = 0
-    start_alloc = {c: initial_capital * norm_w[c] for c in cols}
+    opening = norm_w if opening_weights is None else opening_weights
+    if set(opening) != set(cols) or not math.isclose(sum(opening.values()), 1) or any(x < 0 for x in opening.values()):
+        raise ValueError("Invalid opening weights")
+    start_alloc = {c: initial_capital * opening[c] for c in cols}
     shares = np.array([start_alloc[c] / px_matrix[0, j] for j, c in enumerate(cols)], dtype=float)
     avg_cost = px_matrix[0, :].copy()
     realized_pnl = np.zeros(len(cols), dtype=float)
@@ -194,7 +198,7 @@ def simulate_portfolio(
                 if cost_rate > 0:
                     # One-step fixed-point solve for total_val_after_cost
                     est_val = total_val
-                    for _ in range(5):
+                    for _ in range(20):
                         target_vals = est_val * target_weights_arr
                         turnover_est = float(np.abs(target_vals - cur_val_vec).sum())
                         est_val = total_val - (turnover_est * cost_rate)
@@ -272,7 +276,7 @@ def simulate_portfolio(
         constituents.append(
             ConstituentLedgerSummary(
                 symbol=sym,
-                weight_start_pct=norm_w[sym] * 100.0,
+                weight_start_pct=opening[sym] * 100.0,
                 weight_end_pct=w_end,
                 starting_value=start_alloc[sym],
                 ending_value=end_pos_val,

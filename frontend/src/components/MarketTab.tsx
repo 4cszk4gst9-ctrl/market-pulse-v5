@@ -272,7 +272,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({
             </div>
             <span className="inline-flex items-center gap-1 rounded-full border border-obsidian-700 bg-obsidian-950 px-2.5 py-0.5 text-[11px] text-slate-300">
               <Sparkles className="h-3 w-3 text-blue-400" aria-hidden="true" />
-              {pulse.market_in_30_seconds.mode === "gemini" ? "Gemini Grounded Brief" : "Live Grounded Brief"}
+              {pulse.market_in_30_seconds.mode === "gemini" ? "Gemini Grounded Brief" : "Market summary"}
             </span>
           </div>
 
@@ -289,9 +289,10 @@ export const MarketTab: React.FC<MarketTabProps> = ({
         <div className="grid gap-4 sm:grid-cols-2 lg:col-span-5 lg:grid-cols-1">
           {/* Market Mood Gauge */}
           <div className="rounded-2xl border border-obsidian-700/80 bg-obsidian-900 p-4">
+            <details className="text-xs text-slate-400 mb-2"><summary>How the score works</summary>Starts at 50. Average ETF move of ±0.45% adds or subtracts 20. VIX below 17 adds 10, at least 24 subtracts 15. A VIX drop of 4% adds 5, a rise of 5% subtracts 10. Sector breadth at or above 70% adds 15, at or below 30% subtracts 15. Range 5–95.</details>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Market Mood</h2>
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Market Mood · {pulse.market_mood.score}/100</h2>
                 {pulse.market_mood.delta_5d !== null && pulse.market_mood.delta_5d !== undefined && (
                   <span
                     className={`font-mono text-[11px] font-semibold tabular-nums ${
@@ -431,6 +432,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({
                   </span>
                 </div>
                 <div className="mt-1 truncate text-xs font-medium text-slate-200">{sec.short}</div>
+                <div className="text-xs text-slate-400">vs SPY {sec.relative_spy?.[sectorHorizon] == null?"—":sec.relative_spy[sectorHorizon]+" pp"}</div>
                 <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
                   <span>{formatPrice(sec.price, sec.currency_symbol)}</span>
                   <span>{sectorHorizon === "1D" ? `1M ${formatPct(sec.return_1m, 1)}` : `1D ${formatPct(sec.change_pct, 1)}`}</span>
@@ -479,6 +481,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({
                     <span className="rounded bg-obsidian-900/80 px-1.5 py-0.5 text-[10px] text-slate-300">{gm.region}</span>
                   </div>
                   <div className="mt-1 text-xs font-medium text-slate-200">{gm.name}</div>
+                  <div className="text-xs text-slate-400">vs SPY {gm.relative_spy?.[globalHorizon] == null?"—":gm.relative_spy[globalHorizon]+" pp"}</div>
                   <div className="mt-2 flex items-baseline justify-between font-mono tabular-nums">
                     <span className="text-xs text-slate-300">{formatPrice(gm.price, gm.currency_symbol)}</span>
                     <span className={`text-xs font-semibold ${pctColorClass(activePct)}`}>

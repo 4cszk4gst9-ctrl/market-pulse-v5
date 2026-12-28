@@ -1,27 +1,33 @@
-# Market Pulse v5 — Global Market Pulse & Equity/Basket Research Terminal
+# Market Pulse v8
 
-A fast, zero-assumed-portfolio global macro dashboard, worldwide equity tearsheet lookup, and equal-weight basket comparison terminal engineered for **1-click Google Cloud Run ($0/month)** deployment and **iPhone Home Screen (PWA)** use.
+Source upgrade from v7 export eba09bb. Build the React frontend before running FastAPI to serve both on one port.
 
-## Highlights
-- **3 Clean Tabs (`Market` | `Compare` | `Watchlist`), Zero Assumed Portfolio:**
-  - **Market:** 9-tile Macro Tape Strip (`SPY`, `QQQ`, `IWM`, `US 10Y`, `2s10s`, `^VIX`, `WTI CL=F`, `Gold GC=F`, `DXY DX-Y.NYB`), **Market in 30 Seconds** (grounded bullets + optional `GEMINI_API_KEY` rewrite), **Market Mood** gauge, **Upcoming Macro Catalysts** (FOMC, CPI, PCE), **11 US GICS Sectors Heatmap**, **Global Markets Row** (`EWJ`, `EZU`, `EWU`, `EEM`), and 5 one-click **Quick Research Matchups**.
-  - **Global Equity Lookup & Tearsheet Drawer:** Header search with visible blue **Search** button (`enterKeyHint="search"`) + `⌘K` shortcut covering US and international exchanges (`.T`, `.AS`, `.DE`, `.PA`, `.L`, `.TO`, `.HK`, `.AX`, `.SW`, `.NS`, etc.), local currency formatting (`$`, `€`, `¥`, `£`, `C$`, `HK$`), 1D–1Y returns, Recharts chart, 52-week range bar, fundamentals, disambiguated RSS headlines, and optional SEC 8-K/Form 4 filings.
-  - **Compare & Baskets + Watchlist:** Head-to-head comparison across any global tickers, 6 built-in themes (`THEME:SAAS`, `THEME:IAAS`, `THEME:SEMIS`, `THEME:MAG7`, `THEME:BANKS`, `THEME:GLOBAL_LEADERS`), and custom `BASKET:T1,T2,...` equal-weight `$10,000` buy-and-hold baskets with `ffill(limit=2)` cross-exchange alignment, mixed-currency disclosure, 4 Recharts chart modes, Big-Move Stress, pandas/numpy Spearman correlation (zero `scipy`), and `localStorage` Watchlist persistence.
-- **Free Multi-Source Global Data Stack:** Async Yahoo Finance (`query1` → `query2` failover, `curl_cffi` Chrome impersonation + `httpx` fallback), optional Twelve Data & Finnhub REST fallbacks, Stooq CSV global suffix fallback, US Treasury XML yields, BLS/Fed/BEA macro catalysts, and SQLite cold-start persistence with `stale_while_revalidate`.
-
-## Local Development
+## Run locally
+Use Node 22 and Python 3.12. From this folder in a shell:
 
 ```bash
-# Backend
+(cd frontend && npm ci && npm run typecheck && npm run build)
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r backend/requirements.txt
 cd backend
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8080
-
-# Frontend (separate terminal)
-cd frontend
-npm install
-npm run dev
+python -m pytest -q
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8080
 ```
 
-See [DEPLOY.md](./DEPLOY.md) for 1-click Google Cloud Run deployment and iPhone PWA installation.
+Open http://127.0.0.1:8080. For provider access export environment variables before starting uvicorn. The example environment file documents the names and is not loaded automatically. Alternatively build the Dockerfile at the repository root and run with an environment file outside the build context. See DEPLOY.md.
+
+## Workflows
+- Market shows 8 global ETF proxies, sector and regional differences versus SPY in percentage points where observation dates agree, and the mood formula.
+- Research defaults to CMCSA. Choose annual, quarterly or TTM. The optional filing cutoff applies to statement facts and ratios only. It filters dated SEC facts before selecting revisions. Current quotes, issuer classification, filing links and current valuation are separate. This is not a complete historical vintage database. Only USD financial facts are supported. Unsupported reporting units or unavailable market capitalization can leave blanks.
+- Screener sorts and filters up to ten submitted symbols. Use raw dollar values for dollar thresholds and percentage points for margins. There is no market-wide index.
+- Scenarios use USD listings only. Inputs are signed daily shocks. HYG is an ETF return in percent. Historical OLS estimates depend on the selected factors. A requested data range may contain fewer observations for newer listings. Check the sample size.
+- Macro provides recent FRED observations and SPY comparisons. Connections shows configuration, not provider uptime.
+- Compare → Portfolio assumptions sets starting capital, costs in bp per traded dollar, annual risk-free percent and methodology. Carry starts with weights accumulated over available history. Constant Treasury yields are proxies. Custom assumptions reset when leaving Compare and are not stored in the URL. CSV requests repeat the query, so new provider data can change results. Local non-USD growth is a normalized illustration. Use full FX conversion for USD interpretation. Confirm missing constituents before relying on a comparison.
+- Existing Watchlist and tearsheets remain available. Legacy service and local-storage names are intentionally preserved.
+
+## Validation
+Run pytest from backend. For the optional offline browser check, build the frontend, install Playwright and its Chromium in your test environment, then run `PYTHONPATH=. python tests/browser_smoke.py` from backend. Set CHROMIUM_PATH if using an existing browser binary. It uses test providers and TestClient, not live feeds.
+
+## Remaining constraints
+No verified live provider access or cloud rollout. SQLite cache is per instance. Test coverage does not certify every ticker, exchange calendar, corporate action or fiscal period. Raw-close fallback avoids switching bases but does not reconstruct missing adjustments. Recharts triggers a production bundle-size warning. See docs/Market-Pulse-Master-Prompt.md for the implementation brief.

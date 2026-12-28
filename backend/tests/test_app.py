@@ -238,10 +238,10 @@ def test_market_pulse_structure_and_zero_portfolio(tmp_path):
     assert data["market_in_30_seconds"]["mode"] == "deterministic"
     assert len(data["upcoming_catalysts"]) >= 3
 
-    # 11 US GICS sectors + 4 Global markets + 5 Quick Research Matchups
+    # 11 US GICS sectors + 8 Global markets + 5 Quick Research Matchups
     assert len(data["sectors"]) == 11
-    assert len(data["global_markets"]) == 4
-    assert [g["symbol"] for g in data["global_markets"]] == ["EWJ", "EZU", "EWU", "EEM"]
+    assert len(data["global_markets"]) == 8
+    assert [g["symbol"] for g in data["global_markets"]] == ["EWC", "INDA", "MCHI", "EWZ", "EWJ", "EZU", "EWU", "EEM"]
     assert len(data["quick_matchups"]) == 5
 
 
@@ -402,7 +402,7 @@ async def test_sqlite_cold_start_and_stale_while_revalidate(tmp_path):
     assert pulse["market_in_30_seconds"]["bullets"] == ["Cached cold-start bullet."]
 
     # Allow background refresh task to finish and update SQLite
-    await asyncio.sleep(0.15)
+    await asyncio.wait_for(app.state.pulse_service._bg_task, timeout=5)
     fresh = await app.state.pulse_service.get_pulse()
     assert fresh["cache_status"] == "fresh"
     assert len(fresh["macro_tape"]) == 9

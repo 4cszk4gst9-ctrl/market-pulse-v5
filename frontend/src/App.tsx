@@ -1,5 +1,16 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, ArrowLeftRight, BarChart3, Lock, Star } from "lucide-react";
+import {
+  BookOpen,
+  Filter,
+  Database,
+  Landmark,
+  FlaskConical,
+  Activity,
+  ArrowLeftRight,
+  BarChart3,
+  Lock,
+  Star,
+} from "lucide-react";
 import {
   ApiError,
   fetchAuthStatus,
@@ -38,20 +49,46 @@ import type {
   ThemeDefinition,
 } from "./types";
 
-type ActiveTab = "market" | "compare" | "watchlist";
+const Research = React.lazy(() => import("./components/Research"));
+type ActiveTab =
+  | "macro"
+  | "research"
+  | "screen"
+  | "sources"
+  | "scenario"
+  | "market"
+  | "compare"
+  | "watchlist";
 
-const VALID_WINDOWS = new Set<CompareWindow>(["1M", "3M", "6M", "1Y", "3Y", "5Y", "MAX"]);
+const VALID_WINDOWS = new Set<CompareWindow>([
+  "1M",
+  "3M",
+  "6M",
+  "1Y",
+  "3Y",
+  "5Y",
+  "MAX",
+]);
 
 function readInitialUrlState() {
   const params = new URLSearchParams(window.location.search);
   const tabRaw = params.get("tab");
-  const tab: ActiveTab = tabRaw === "compare" || tabRaw === "watchlist" ? tabRaw : "market";
+  const tab: ActiveTab =
+    tabRaw === "research" ||
+    tabRaw === "screen" ||
+    tabRaw === "scenario" ||
+    tabRaw === "sources" ||
+    tabRaw === "macro" ||
+    tabRaw === "compare" ||
+    tabRaw === "watchlist"
+      ? tabRaw
+      : "market";
   const left = (params.get("left") || "THEME:SAAS").toUpperCase();
   const right = (params.get("right") || "THEME:IAAS").toUpperCase();
   const wRaw = (params.get("w") || "1Y").toUpperCase() as CompareWindow;
   const windowOpt: CompareWindow = VALID_WINDOWS.has(wRaw) ? wRaw : "1Y";
   const rebalRaw = (params.get("rebal") || "drift").toLowerCase();
-  const rebalance: RebalanceMode = rebalRaw === "monthly" ? "monthly" : "drift";
+  const rebalance: RebalanceMode = rebalRaw === "monthly" || rebalRaw === "quarterly" || rebalRaw === "annual" ? rebalRaw : "drift";
   const fxRaw = (params.get("fx") || "local").toLowerCase();
   const fx: FxMode = fxRaw === "usd" ? "usd" : "local";
   return { tab, left, right, windowOpt, rebalance, fx };
@@ -75,18 +112,31 @@ export const App: React.FC = () => {
 
   const [compareLeft, setCompareLeft] = useState(initial.left);
   const [compareRight, setCompareRight] = useState(initial.right);
-  const [compareWindow, setCompareWindow] = useState<CompareWindow>(initial.windowOpt);
-  const [compareRebal, setCompareRebal] = useState<RebalanceMode>(initial.rebalance);
+  const [compareWindow, setCompareWindow] = useState<CompareWindow>(
+    initial.windowOpt,
+  );
+  const [compareRebal, setCompareRebal] = useState<RebalanceMode>(
+    initial.rebalance,
+  );
   const [compareFx, setCompareFx] = useState<FxMode>(initial.fx);
 
   const [tearsheetSymbol, setTearsheetSymbol] = useState<string | null>(null);
-  const [tearsheetSection, setTearsheetSection] = useState<TearsheetSectionTarget>("overview");
+  const [tearsheetSection, setTearsheetSection] =
+    useState<TearsheetSectionTarget>("overview");
   const [macroDrawerOpen, setMacroDrawerOpen] = useState(false);
 
-  const [watchlistTickers, setWatchlistTickers] = useState<string[]>(() => loadWatchlistTickers());
-  const [savedBaskets, setSavedBaskets] = useState<SavedBasket[]>(() => loadSavedBaskets());
-  const [watchlistBenchmark, setWatchlistBenchmark] = useState<string>(() => loadWatchlistBenchmark());
-  const [watchlistCatalysts, setWatchlistCatalysts] = useState<MacroCatalyst[]>([]);
+  const [watchlistTickers, setWatchlistTickers] = useState<string[]>(() =>
+    loadWatchlistTickers(),
+  );
+  const [savedBaskets, setSavedBaskets] = useState<SavedBasket[]>(() =>
+    loadSavedBaskets(),
+  );
+  const [watchlistBenchmark, setWatchlistBenchmark] = useState<string>(() =>
+    loadWatchlistBenchmark(),
+  );
+  const [watchlistCatalysts, setWatchlistCatalysts] = useState<MacroCatalyst[]>(
+    [],
+  );
   const [syncBanner, setSyncBanner] = useState<string | null>(null);
 
   // Sync deep-linkable URL query parameters whenever tab or compare params change
@@ -102,7 +152,14 @@ export const App: React.FC = () => {
     }
     const nextUrl = `${window.location.pathname}?${params.toString()}${window.location.hash}`;
     window.history.replaceState(null, "", nextUrl);
-  }, [activeTab, compareLeft, compareRight, compareWindow, compareRebal, compareFx]);
+  }, [
+    activeTab,
+    compareLeft,
+    compareRight,
+    compareWindow,
+    compareRebal,
+    compareFx,
+  ]);
 
   // Auto-import #sync=... Watchlist hash on initial load (Desktop <-> iPhone PWA sync)
   useEffect(() => {
@@ -116,12 +173,21 @@ export const App: React.FC = () => {
         });
         setSavedBaskets((prev) => {
           const existingSpecs = new Set(prev.map((b) => b.spec));
-          const merged = [...decoded.baskets.filter((b) => !existingSpecs.has(b.spec)), ...prev];
+          const merged = [
+            ...decoded.baskets.filter((b) => !existingSpecs.has(b.spec)),
+            ...prev,
+          ];
           saveSavedBaskets(merged);
           return merged;
         });
-        setSyncBanner(`Synced ${decoded.tickers.length} ticker(s) and ${decoded.baskets.length} basket(s) from link.`);
-        window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+        setSyncBanner(
+          `Synced ${decoded.tickers.length} ticker(s) and ${decoded.baskets.length} basket(s) from link.`,
+        );
+        window.history.replaceState(
+          null,
+          "",
+          `${window.location.pathname}${window.location.search}`,
+        );
         window.setTimeout(() => setSyncBanner(null), 4000);
       }
     }
@@ -140,7 +206,8 @@ export const App: React.FC = () => {
         const todayMs = new Date().setHours(0, 0, 0, 0);
         const list: MacroCatalyst[] = [];
         for (const q of res.quotes) {
-          if (!q.next_earnings || !/^\d{4}-\d{2}-\d{2}$/.test(q.next_earnings)) continue;
+          if (!q.next_earnings || !/^\d{4}-\d{2}-\d{2}$/.test(q.next_earnings))
+            continue;
           const dtMs = new Date(`${q.next_earnings}T00:00:00`).getTime();
           const days = Math.round((dtMs - todayMs) / 86400000);
           if (days >= 0 && days <= 90) {
@@ -175,7 +242,9 @@ export const App: React.FC = () => {
         setPinRequired(true);
         setAuthenticated(false);
       } else {
-        setPulseError(err instanceof Error ? err.message : "Failed to load market pulse");
+        setPulseError(
+          err instanceof Error ? err.message : "Failed to load market pulse",
+        );
       }
     } finally {
       setPulseLoading(false);
@@ -208,7 +277,10 @@ export const App: React.FC = () => {
     void bootstrap();
   }, [bootstrap]);
 
-  const handleOpenTearsheet = (symbol: string, section: TearsheetSectionTarget = "overview") => {
+  const handleOpenTearsheet = (
+    symbol: string,
+    section: TearsheetSectionTarget = "overview",
+  ) => {
     setTearsheetSection(section);
     setTearsheetSymbol(symbol.trim().toUpperCase());
   };
@@ -216,13 +288,19 @@ export const App: React.FC = () => {
   const handleToggleStar = (symbol: string) => {
     const sym = symbol.trim().toUpperCase();
     setWatchlistTickers((prev) => {
-      const next = prev.includes(sym) ? prev.filter((s) => s !== sym) : [sym, ...prev];
+      const next = prev.includes(sym)
+        ? prev.filter((s) => s !== sym)
+        : [sym, ...prev];
       saveWatchlistTickers(next);
       return next;
     });
   };
 
-  const handleSaveBasket = (name: string, tickers: string[], weights?: Record<string, number>) => {
+  const handleSaveBasket = (
+    name: string,
+    tickers: string[],
+    weights?: Record<string, number>,
+  ) => {
     const spec = weights
       ? `BASKET:${tickers.map((t) => `${t}:${weights[t] ?? Math.round(100 / tickers.length)}`).join(",")}`
       : `BASKET:${tickers.join(",")}`;
@@ -259,7 +337,10 @@ export const App: React.FC = () => {
     });
     setSavedBaskets((prev) => {
       const existingSpecs = new Set(prev.map((b) => b.spec));
-      const merged = [...baskets.filter((b) => !existingSpecs.has(b.spec)), ...prev];
+      const merged = [
+        ...baskets.filter((b) => !existingSpecs.has(b.spec)),
+        ...prev,
+      ];
       saveSavedBaskets(merged);
       return merged;
     });
@@ -280,7 +361,7 @@ export const App: React.FC = () => {
   if (!authReady) {
     return (
       <div className="flex min-h-[100dvh] items-center justify-center bg-obsidian-950 text-xs text-slate-400">
-        Loading Market Pulse v6…
+        Loading Market Pulse v8…
       </div>
     );
   }
@@ -311,13 +392,18 @@ export const App: React.FC = () => {
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 to-emerald-500 text-obsidian-950 shadow-sm">
-                  <Activity className="h-4 w-4 stroke-[2.5]" aria-hidden="true" />
+                  <Activity
+                    className="h-4 w-4 stroke-[2.5]"
+                    aria-hidden="true"
+                  />
                 </div>
                 <div>
                   <div className="flex items-center gap-1.5">
-                    <span className="text-sm font-bold tracking-tight text-white">Market Pulse</span>
+                    <span className="text-sm font-bold tracking-tight text-white">
+                      Market Pulse
+                    </span>
                     <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
-                      v6
+                      v8
                     </span>
                   </div>
                   <p className="hidden text-[11px] text-slate-400 sm:block">
@@ -341,7 +427,9 @@ export const App: React.FC = () => {
 
             <div className="flex flex-1 items-center gap-2 sm:max-w-xl">
               <SearchBar
-                onSelectSymbol={(sym, section) => handleOpenTearsheet(sym, section)}
+                onSelectSymbol={(sym, section) =>
+                  handleOpenTearsheet(sym, section)
+                }
                 onCompareCommand={(l, r) => handleLaunchCompare(l, r)}
                 onOpenMacroDrawer={() => setMacroDrawerOpen(true)}
               />
@@ -360,10 +448,18 @@ export const App: React.FC = () => {
           </div>
 
           {/* Strictly 3 Clean Tabs (Market | Compare | Watchlist) — Zero Assumed Portfolio */}
-          <nav aria-label="Primary sections" className="mt-2.5 flex items-center gap-1 overflow-x-auto">
+          <nav
+            aria-label="Primary sections"
+            className="mt-2.5 flex items-center gap-1 overflow-x-auto"
+          >
             {(
               [
                 { id: "market", label: "Market", icon: BarChart3 },
+                { id: "macro", label: "Macro", icon: Landmark },
+                { id: "research", label: "Research", icon: BookOpen },
+                { id: "screen", label: "Screener", icon: Filter },
+                { id: "scenario", label: "Scenarios", icon: FlaskConical },
+                { id: "sources", label: "Connections", icon: Database },
                 { id: "compare", label: "Compare", icon: ArrowLeftRight },
                 {
                   id: "watchlist",
@@ -380,10 +476,15 @@ export const App: React.FC = () => {
                   aria-current={selected ? "page" : undefined}
                   onClick={() => setActiveTab(id)}
                   className={`mp-tab inline-flex shrink-0 items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold transition focus:outline-none ${
-                    selected ? "text-white" : "text-slate-400 hover:text-slate-200"
+                    selected
+                      ? "text-white"
+                      : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  <Icon className={`h-3.5 w-3.5 ${selected ? "text-blue-400" : "text-slate-500"}`} aria-hidden="true" />
+                  <Icon
+                    className={`h-3.5 w-3.5 ${selected ? "text-blue-400" : "text-slate-500"}`}
+                    aria-hidden="true"
+                  />
                   <span>{label}</span>
                 </button>
               );
@@ -454,13 +555,28 @@ export const App: React.FC = () => {
             onCompare={(left, right) => handleLaunchCompare(left, right)}
           />
         )}
+        {activeTab !== "market" &&
+          activeTab !== "compare" &&
+          activeTab !== "watchlist" && (
+            <React.Suspense fallback="Loading…">
+              <Research
+                key={activeTab}
+                page={activeTab}
+                series={fredSeries}
+                open={() => setMacroDrawerOpen(true)}
+                compare={(s) => handleLaunchCompare(s, "SPY")}
+              />
+            </React.Suspense>
+          )}
       </main>
 
       {/* Overlay 1: Global Equity Tearsheet Drawer (native modal <dialog>) */}
       <TearsheetDrawer
         symbol={tearsheetSymbol}
         initialSection={tearsheetSection}
-        isStarred={tearsheetSymbol ? watchlistTickers.includes(tearsheetSymbol) : false}
+        isStarred={
+          tearsheetSymbol ? watchlistTickers.includes(tearsheetSymbol) : false
+        }
         onClose={() => setTearsheetSymbol(null)}
         onToggleStar={handleToggleStar}
         onCompareSymbol={(sym) => handleLaunchCompare(sym, "SPY")}

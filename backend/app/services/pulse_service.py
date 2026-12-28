@@ -453,6 +453,16 @@ class PulseService:
             macro_tape.append(tile)
             tape_by_id[tid] = tile
 
+        def relative(chart):
+            spy = charts.get("SPY") or {}
+            result = {}
+            if chart and chart.get("as_of") and chart["as_of"] == spy.get("as_of"):
+                for h in ("1D","1W","1M"):
+                    a,b = [x.get("change_pct") if h=="1D" else (x.get("returns") or {}).get(h) for x in (chart,spy)]
+                    if a is not None and b is not None:
+                        result[h] = round(a-b,2)
+            return result
+
         sectors: list[dict[str, Any]] = []
         for s in US_GICS_SECTORS:
             chart = charts.get(s["symbol"])
@@ -464,6 +474,7 @@ class PulseService:
                     "price": chart.get("price") if chart else None,
                     "currency_symbol": chart.get("currency_symbol", "$") if chart else "$",
                     "change_pct": chart.get("change_pct") if chart else None,
+                    "relative_spy": relative(chart),
                     "return_1w": (chart.get("returns") or {}).get("1W") if chart else None,
                     "return_1m": (chart.get("returns") or {}).get("1M") if chart else None,
                     "as_of": chart.get("as_of") if chart else None,
@@ -483,6 +494,7 @@ class PulseService:
                     "price": chart.get("price") if chart else None,
                     "currency_symbol": chart.get("currency_symbol", "$") if chart else "$",
                     "change_pct": chart.get("change_pct") if chart else None,
+                    "relative_spy": relative(chart),
                     "return_1w": (chart.get("returns") or {}).get("1W") if chart else None,
                     "return_1m": (chart.get("returns") or {}).get("1M") if chart else None,
                     "as_of": chart.get("as_of") if chart else None,

@@ -379,9 +379,19 @@ def normalize_xbrl_facts(
     *,
     quarterly_limit: int = 20,
     annual_limit: int = 10,
+    filed_by: Optional[str] = None,
 ) -> dict[str, Any]:
     """Deterministically normalize SEC XBRL companyfacts into up to 20Q quarterly, 10Y annual, and TTM statements."""
     taxonomy, tax_name = _get_taxonomy_map(companyfacts)
+    if filed_by:
+        date.fromisoformat(filed_by)
+        taxonomy = {
+            tag: {"units": {
+                unit: [row for row in rows if row.get("filed") and row["filed"] <= filed_by]
+                for unit, rows in concept.get("units", {}).items()
+            }}
+            for tag, concept in taxonomy.items() if isinstance(concept, dict)
+        }
     if not taxonomy:
         return {"quarterly": [], "annual": [], "ttm": None, "taxonomy": tax_name}
 
@@ -772,7 +782,7 @@ class EdgarClient:
         out["age_seconds"] = age_s
         return out
 
-    async def fetch_financials(self, symbol: str, *, force: bool = False) -> dict[str, Any]:
+    async def fetch_financials(self, symbol: str, *, force: bool = False, filed_by: Optional[str] = None) -> dict[str, Any]:
         """Fetch and normalize XBRL companyfacts into up to 20Q quarterly, 10Y annual, and TTM statements."""
         sym = symbol.strip().upper()
         if not self.configured:
@@ -787,7 +797,7 @@ class EdgarClient:
             status, data = await self._sec_get_json(url)
             if status != 200 or not isinstance(data, dict):
                 return {"quarterly": [], "annual": [], "ttm": None, "as_of": None, "status": "degraded"}
-            normalized = normalize_xbrl_facts(data)
+            normalized = normalize_xbrl_facts(data, filed_by=filed_by)
             q = normalized["quarterly"]
             a = normalized["annual"]
             as_of = q[-1]["period_end"] if q else (a[-1]["period_end"] if a else None)
@@ -802,7 +812,7 @@ class EdgarClient:
 
         payload, cache_status, age_s = await self.cache_store.get_or_fetch(
             "edgar_facts_cache",
-            f"facts:{cik}",
+            f"facts:{cik}:{filed_by or 'latest'}",
             ttl_seconds=TTL_EDGAR_FACTS,
             stale_seconds=86400 * 14,
             fetcher=_fetch_facts,
@@ -813,7 +823,7 @@ class EdgarClient:
         out["age_seconds"] = age_s
         return out
 
-    async def get_company_edgar(self, symbol: str, *, force: bool = False) -> dict[str, Any]:
+    async def get_company_edgar(self, symbol: str, *, force: bool = False, filed_by: Optional[str] = None) -> dict[str, Any]:
         """Combined EDGAR payload for /api/edgar/{symbol} and Research/Tearsheet."""
         sub = await self.fetch_submissions(symbol, limit=25, force=force)
         if sub.get("status") in ("unconfigured", "not_us_filer"):
@@ -821,7 +831,7 @@ class EdgarClient:
                 **sub,
                 "financials": {"quarterly": [], "annual": []},
             }
-        fin = await self.fetch_financials(symbol, force=force)
+        fin = await self.fetch_financials(symbol, force=force, filed_by=filed_by)
         return {
             "symbol": sub["symbol"],
             "cik": sub.get("cik"),

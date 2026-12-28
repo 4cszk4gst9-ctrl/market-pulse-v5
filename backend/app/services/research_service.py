@@ -85,11 +85,11 @@ class ResearchService:
                 unit=chart.get("currency") or "USD",
                 methodology=str(chart.get("return_basis") or "raw_close"),
                 coverage_pct=chart.get("adjustment_coverage_pct"),
-                freshness="live",
+                freshness="unknown",
             ),
         }
 
-    async def get_financials(self, symbol: str, *, period: str = "annual") -> dict[str, Any]:
+    async def get_financials(self, symbol: str, *, period: str = "annual", filed_by: Optional[str] = None) -> dict[str, Any]:
         sym = symbol.strip().upper()
         p = period.strip().lower()
         if p not in ("annual", "quarterly", "ttm"):
@@ -108,13 +108,13 @@ class ResearchService:
                     source="sec_edgar_unconfigured",
                     currency=None,
                     unit="USD",
-                    methodology="point_in_time_xbrl",
+                    methodology="latest_filed_usd_xbrl",
                     freshness="unavailable",
                 ),
             }
 
         edgar_data, fund = await asyncio.gather(
-            self.edgar.get_company_edgar(sym),
+            self.edgar.get_company_edgar(sym, filed_by=filed_by) if filed_by else self.edgar.get_company_edgar(sym),
             self.market_data.fetch_fundamentals(sym),
         )
         fin = edgar_data.get("financials") or {}
@@ -135,11 +135,12 @@ class ResearchService:
         elif p == "quarterly":
             rows = quarterly
             latest_for_ratios = quarterly[-1] if quarterly else None
-            prior_for_ratios = quarterly[-5] if len(quarterly) >= 5 else None
+            from ..providers.edgar_client import _find_prior_year_row
+            prior_for_ratios = _find_prior_year_row(quarterly, latest_for_ratios["period_end"]) if latest_for_ratios else None
         else:
             rows = [ttm] if ttm else []
             latest_for_ratios = ttm
-            prior_for_ratios = annual[-2] if len(annual) >= 2 else None
+            prior_for_ratios = None
 
         ratios = (
             compute_fundamental_ratios(latest_for_ratios, prior_for_ratios, is_bank_or_insurer=bank_mode)
@@ -157,15 +158,16 @@ class ResearchService:
             "period": p,
             "status": edgar_data.get("status", "ok"),
             "industry_mode": "financial_institution" if bank_mode else "corporate",
+            "filed_by": filed_by,
             "rows": rows,
             "ttm": ttm,
             "ratios": ratios,
             "provenance": make_provenance(
                 source="sec_edgar",
-                observation_date=edgar_data.get("as_of"),
+                observation_date=rows[-1].get("period_end") if rows else None,
                 currency="USD",
                 unit="USD",
-                methodology="point_in_time_xbrl",
+                methodology="latest_filed_usd_xbrl",
                 actual_observations=len(rows),
                 freshness="fresh" if rows else "unavailable",
                 missing_or_fallback=edgar_data.get("degraded_reason"),
@@ -193,8 +195,8 @@ class ResearchService:
             industry=fund.get("industry"),
         )
         multiples = compute_valuation_multiples(
-            market_cap=fund.get("market_cap"),
-            ttm_period=ttm or (annual[-1] if annual else None),
+            market_cap=fund.get("market_cap") if fund.get("market_cap_currency") == "USD" else None,
+            ttm_period=ttm,
             latest_balance_sheet=latest_bs,
             is_bank_or_insurer=bank_mode,
         )
@@ -207,7 +209,7 @@ class ResearchService:
                 observation_date=multiples.get("financials_as_of"),
                 currency="USD",
                 unit="ratio",
-                methodology="point_in_time_xbrl",
+                methodology="latest_filed_usd_xbrl",
                 freshness="fresh" if multiples.get("market_cap") else "unavailable",
             ),
         }
@@ -245,8 +247,8 @@ class ResearchService:
                     "net_debt_to_ebitda": ratios.get("net_debt_to_ebitda"),
                     "as_of": mult.get("financials_as_of"),
                 }
-            except Exception as exc:
-                return {"symbol": sym, "error": str(exc)}
+            except Exception:
+                return {"symbol": sym, "error": "Provider unavailable"}
 
         peers = list(await asyncio.gather(*[_one(s) for s in symbols[:10]]))
         return {
@@ -256,8 +258,8 @@ class ResearchService:
                 source="market_data,sec_edgar",
                 currency="USD",
                 unit="mixed",
-                methodology="point_in_time_xbrl",
+                methodology="latest_filed_usd_xbrl",
                 actual_observations=len(peers),
-                freshness="live",
+                freshness="unknown",
             ),
         }

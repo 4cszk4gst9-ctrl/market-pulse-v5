@@ -162,7 +162,7 @@ def test_t08_price_normalization_honest_basis():
         for i in range(1, 11)
     ]
     norm_mixed = normalize_price_series(bars_mixed, preferred_basis="total_return")
-    assert norm_mixed.basis == "mixed"
+    assert norm_mixed.basis == "raw_close"
     assert norm_mixed.adjustment_coverage_pct == 50.0
 
 

@@ -58,6 +58,7 @@ export interface SectorTile {
   change_pct: number | null;
   return_1w: number | null;
   return_1m: number | null;
+  relative_spy?: Record<string,number>;
   as_of?: string | null;
   source: string;
 }
@@ -72,6 +73,7 @@ export interface GlobalMarketTile {
   change_pct: number | null;
   return_1w: number | null;
   return_1m: number | null;
+  relative_spy?: Record<string,number>;
   as_of?: string | null;
   source: string;
 }
@@ -343,6 +345,9 @@ export interface ConstituentRow {
 }
 
 export interface CompareLeg {
+  total_turnover_pct?: number;
+  total_tx_costs?: number;
+  reconciled?: boolean;
   kind: "ticker" | "theme" | "basket" | "fred";
   id: string;
   label: string;
@@ -378,9 +383,11 @@ export interface CompareEventPin {
 }
 
 export interface CompareResponse {
+  methodology?: string;
+  risk_free_source?: string;
   chart_mode?: "standard" | "dual_axis";
   window: string;
-  rebalance?: "drift" | "monthly";
+  rebalance?: "drift" | "monthly" | "quarterly" | "annual";
   fx_mode?: "local" | "usd";
   risk_free_rate_pct?: number;
   start_date: string;
@@ -469,7 +476,8 @@ export interface SavedBasket {
   createdAt: string;
 }
 
-export type TearsheetSectionTarget = "overview" | "financials" | "filings" | "news";
+export type TearsheetSectionTarget =
+  "overview" | "financials" | "filings" | "news";
 
 export interface DataProvenance {
   source: string;
@@ -481,7 +489,12 @@ export interface DataProvenance {
   coverage_pct: number | null;
   expected_observations: number | null;
   actual_observations: number | null;
-  freshness: "live" | "fresh" | "stale_while_revalidate" | "cached_fallback" | "unavailable";
+  freshness:
+    | "live"
+    | "fresh"
+    | "stale_while_revalidate"
+    | "cached_fallback"
+    | "unavailable";
   missing_or_fallback: string | null;
 }
 
@@ -532,4 +545,3 @@ export interface ScenarioAnalyzeResponse {
   disclosure: string;
   provenance?: DataProvenance;
 }
-

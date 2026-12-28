@@ -45,7 +45,7 @@ def test_diagnostics_reports_all_7_integrations_without_secret_leaks():
     assert secret_gemini not in raw
 
     data = resp.json()
-    assert data["version"] == "7.0.0"
+    assert data["version"] == "8.0.0"
     assert data["total_count"] == 7
     by_id = {i["id"]: i for i in data["integrations"]}
     assert by_id["yahoo_finance"]["configured"] is True

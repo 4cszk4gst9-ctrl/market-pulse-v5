@@ -1,4 +1,4 @@
-# Market Pulse v7 — Quantitative & Financial Methodology
+# Market Pulse v8 — Quantitative & Financial Methodology
 
 ## 1. Price Normalization & Return Basis
 Implemented in `backend/app/analytics/returns.py`.
@@ -35,6 +35,6 @@ Implemented in `backend/app/providers/edgar_client.py` and `backend/app/analytic
 
 ## 6. Multi-Factor OLS Scenario Stress Testing
 Implemented in `backend/app/analytics/scenarios.py`.
-- Uses `numpy.linalg.lstsq` / `pinv` across `equity_spy_pct`, `treasury_10y_bps`, `usd_dxy_pct`, `oil_pct`, `gold_pct`, `vix_pts`, and `credit_hy_bps`.
+- Uses `numpy.linalg.lstsq` / `pinv` across `equity_spy_pct`, `treasury_10y_bps`, `usd_dxy_pct`, `oil_pct`, `gold_pct`, `vix_pts`, and `hyg_return_pct`.
 - Reports factor betas, standard errors, t-stats, $R^2$ / adjusted $R^2$, 95% residual prediction range, and limitations.
 - Samples with `< 60` aligned observations return `status: "unavailable"` rather than implying zero risk.

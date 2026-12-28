@@ -155,9 +155,12 @@ def normalize_price_series(
         else:
             basis = "total_return"
     elif use_adj and adjusted_bars > 0:
-        basis = "mixed"
+        basis = "raw_close"
+        # A single unadjusted bar must never be spliced into an adjusted series.
+        raw = {str(b["date"]): float(b["close"]) for b in bars if b.get("date") and _is_valid_pos(b.get("close"))}
+        dates, values = list(raw), list(raw.values())
         warnings.append(
-            f"Only {adjusted_bars}/{total_bars} ({coverage_pct:.1f}%) bars have adj_close; remainder fell back to raw close."
+            f"Only {adjusted_bars}/{total_bars} ({coverage_pct:.1f}%) bars have adj_close; using raw closes throughout."
         )
     elif preferred_basis == "split_adjusted":
         basis = "split_adjusted"

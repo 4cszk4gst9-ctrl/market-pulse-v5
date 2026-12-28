@@ -25,7 +25,7 @@ FACTOR_SPECS: dict[str, dict[str, Any]] = {
     "oil_pct": {"symbol": "CL=F", "label": "WTI Crude Oil", "kind": "pct_return", "unit": "%"},
     "gold_pct": {"symbol": "GLD", "label": "Gold (GLD)", "kind": "pct_return", "unit": "%"},
     "vix_pts": {"symbol": "^VIX", "label": "VIX Volatility", "kind": "level_pts", "unit": "pts"},
-    "credit_hy_bps": {"symbol": "HYG", "label": "HY Credit Proxy (HYG)", "kind": "pct_return", "unit": "%"},
+    "hyg_return_pct": {"symbol": "HYG", "label": "HY Credit Proxy (HYG)", "kind": "pct_return", "unit": "%"},
 }
 
 
@@ -95,7 +95,11 @@ def run_factor_scenario(
     X = np.column_stack([np.ones(n), X_raw])
 
     # OLS via lstsq (numerically stable, handles collinearity gracefully, zero scipy)
-    coefs, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+    coefs, _, rank, _ = np.linalg.lstsq(X, y, rcond=None)
+    if rank < X.shape[1]:
+        return dict(status="unavailable", reason="Factors are linearly dependent.", factors=[],
+                    estimated_impact_pct=None, estimated_impact_usd=None, uncertainty_range_pct=None,
+                    sample_size=n, disclosure="Statistical stress test only.")
     y_hat = X @ coefs
     resid = y - y_hat
 
@@ -119,7 +123,7 @@ def run_factor_scenario(
     # Prediction uncertainty band for a hypothetical single-period shock (~1.96 * sigma * sqrt(1 + h))
     x0 = np.concatenate([[1.0], shock_vec])
     leverage = max(0.0, float(x0 @ xtx_inv @ x0))
-    pred_se = resid_std * math.sqrt(1.0 + min(leverage, 25.0))
+    pred_se = resid_std * math.sqrt(1.0 + leverage)
     ci_low = estimated_pct - 1.96 * pred_se
     ci_high = estimated_pct + 1.96 * pred_se
 

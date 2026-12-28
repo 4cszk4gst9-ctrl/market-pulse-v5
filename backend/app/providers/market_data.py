@@ -240,9 +240,9 @@ def compute_horizon_returns(
         returns["1M"] = _compute_return_pct(history, 21)
     if len(history) >= 64:
         returns["3M"] = _compute_return_pct(history, 63)
-    if len(history) >= 240:
+    if len(history) >= 253:
         returns["1Y"] = _compute_return_pct(history, min(252, len(history) - 1))
-    if len(history) >= 650:
+    if len(history) >= 757:
         returns["3Y"] = _compute_return_pct(history, min(756, len(history) - 1))
 
     # YTD: anchor at last close of previous calendar year (or earliest bar of current year)
@@ -253,7 +253,7 @@ def compute_horizon_returns(
             ytd_base = prev_year_bars[-1]["close"]
         else:
             curr_year_bars = [b for b in history if int(b["date"][:4]) == latest_year]
-            ytd_base = curr_year_bars[0]["close"] if len(curr_year_bars) >= 2 else None
+            ytd_base = None
         if ytd_base and ytd_base > 0 and last_close is not None:
             returns["YTD"] = round(((last_close / ytd_base) - 1.0) * 100.0, 2)
     except (ValueError, IndexError):
@@ -446,7 +446,7 @@ class MarketDataProvider:
         if not api_key:
             return None
         td_sym, td_exchange = to_twelvedata_symbol(symbol)
-        outputsize = 800 if range_str in ("3y", "5y", "max") else 260
+        outputsize = 1600 if range_str in ("5y", "10y", "max") else 800 if range_str == "3y" else 260
         params: dict[str, Any] = {
             "symbol": td_sym,
             "interval": "1day",
@@ -544,7 +544,7 @@ class MarketDataProvider:
                 )
             if not rows:
                 return None
-            limit = 800 if range_str in ("3y", "5y", "max") else 260
+            limit = 1600 if range_str in ("5y", "10y", "max") else 800 if range_str == "3y" else 260
             history = rows[-limit:]
             currency = infer_currency_from_symbol(symbol)
             price = history[-1]["close"]
@@ -628,6 +628,7 @@ class MarketDataProvider:
 
                 parsed = {
                     "market_cap": market_cap,
+                    "market_cap_currency": price_mod.get("currency"),
                     "pe_ratio": round(pe_ratio, 2) if pe_ratio is not None else None,
                     "forward_pe": round(forward_pe, 2) if forward_pe is not None else None,
                     "dividend_yield": div_yield,

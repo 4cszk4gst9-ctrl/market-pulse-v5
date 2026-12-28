@@ -1,9 +1,10 @@
-"""FastAPI application entrypoint for Market Pulse v6 serving /api/* endpoints and the compiled React SPA."""
+"""FastAPI application entrypoint for Market Pulse v8 serving /api/* endpoints and the compiled React SPA."""
 
 from __future__ import annotations
 
 import asyncio
 import csv
+from datetime import date
 import hmac
 import io
 import logging
@@ -111,8 +112,8 @@ def create_app(
 
     # Disable OpenAPI/Swagger docs in production (returns 404 on /docs, /redoc, /openapi.json)
     app = FastAPI(
-        title="Market Pulse v7",
-        version="7.0.0",
+        title="Market Pulse v8",
+        version="8.0.0",
         lifespan=lifespan,
         docs_url=None if cfg.is_production else "/docs",
         redoc_url=None if cfg.is_production else "/redoc",
@@ -146,7 +147,7 @@ def create_app(
 
     @app.get("/healthz")
     async def healthz():
-        return {"status": "ok", "service": "market-pulse-v6", "env": cfg.env}
+        return {"status": "ok", "service": "market-pulse-v8", "env": cfg.env}
 
     @app.get("/api/auth/status")
     async def auth_status(request: Request):
@@ -197,7 +198,7 @@ def create_app(
                 raise HTTPException(status_code=403, detail="Invalid or missing X-Warm-Token.")
         else:
             ip = get_client_ip(request, cfg.trusted_proxy_header)
-            if ip not in ("127.0.0.1", "::1", "localhost", "testclient"):
+            if ip not in ("128.0.0.1", "::1", "localhost", "testclient"):
                 raise HTTPException(status_code=403, detail="Warm endpoint restricted to localhost unless WARM_TOKEN is set.")
 
         results = await asyncio.gather(
@@ -322,9 +323,9 @@ def create_app(
         return await research_service.get_overview(sym)
 
     @app.get("/api/research/{symbol}/financials")
-    async def research_financials(symbol: str, period: str = Query(default="annual")):
+    async def research_financials(symbol: str, period: str = Query(default="annual"), filed_by: Optional[date] = None):
         sym = validate_ticker(symbol)
-        return await research_service.get_financials(sym, period=period)
+        return await research_service.get_financials(sym, period=period, filed_by=filed_by.isoformat() if filed_by else None)
 
     @app.get("/api/research/{symbol}/valuation")
     async def research_valuation(symbol: str):
@@ -359,6 +360,10 @@ def create_app(
             buf = io.StringIO()
             buf.write("\ufeff")  # UTF-8 BOM for Excel compatibility
             writer = csv.writer(buf)
+            if result.get("chart_mode") == "dual_axis":
+                writer.writerow(["date","left_value","right_value"])
+                writer.writerows((r["date"], r["a_value"], r["b_value"]) for r in result["series"])
+                return Response(content=buf.getvalue(),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=macro.csv"})
             writer.writerow([
                 "date",
                 "left_growth",

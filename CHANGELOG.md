@@ -1,3 +1,7 @@
+# v8 changes
+
+Research, peer screen, scenario analysis, macro history, diagnostics, expanded global coverage, portfolio controls and regression tests. Mixed adjustments fall back to consistent raw prices. HYG shocks now require hyg_return_pct. The private deployment helper expects explicit service settings. See README.md.
+
 # Changelog
 
 ## 7.0.0 — Financial Research & Cross-Asset Intelligence Terminal

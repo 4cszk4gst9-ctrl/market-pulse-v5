@@ -1,4 +1,4 @@
-# Market Pulse v7 — REST API Reference
+# Market Pulse v8 — REST API Reference
 
 Base URL: same-origin (`/api/*`). All third-party calls happen server-side.
 Production mode (`ENV=production`) disables `/docs`, `/redoc`, and `/openapi.json` and enforces strict CSP.
@@ -30,3 +30,5 @@ Production mode (`ENV=production`) disables `/docs`, `/redoc`, and `/openapi.jso
 - `GET /api/tearsheet/{symbol}`
 - `GET /api/quotes?tickers=...&include_earnings=false`
 - `GET /api/search?q=...&limit=12`
+
+Financials accept optional filed_by=YYYY-MM-DD. HYG shocks use hyg_return_pct. Non-USD scenario targets and missing histories return HTTP 422. Explicit equity comparison periods require sufficient overlapping sessions. MAX uses available history.

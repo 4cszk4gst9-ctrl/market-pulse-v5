@@ -258,6 +258,10 @@ US_GICS_SECTORS: list[dict[str, str]] = [
 ]
 
 GLOBAL_MARKETS: list[dict[str, str]] = [
+    {"symbol":"EWC","name":"Canada","region":"Americas","benchmark":"Canada ETF"},
+    {"symbol":"INDA","name":"India","region":"APAC","benchmark":"India ETF"},
+    {"symbol":"MCHI","name":"China","region":"APAC","benchmark":"China ETF"},
+    {"symbol":"EWZ","name":"Brazil","region":"Americas","benchmark":"Brazil ETF"},
     {"symbol": "EWJ", "name": "Japan", "region": "APAC", "benchmark": "MSCI Japan ETF"},
     {"symbol": "EZU", "name": "Eurozone", "region": "Europe", "benchmark": "MSCI Eurozone ETF"},
     {"symbol": "EWU", "name": "United Kingdom", "region": "Europe", "benchmark": "MSCI UK ETF"},

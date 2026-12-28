@@ -70,7 +70,7 @@ def build_diagnostics(settings: Settings) -> dict[str, Any]:
     ]
 
     return {
-        "version": "7.0.0",
+        "version": "8.0.0",
         "generated_at": utc_now_iso(),
         "env": settings.env,
         "integrations": integrations,

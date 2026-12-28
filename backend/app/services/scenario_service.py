@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+from ..analytics.returns import normalize_price_series
 from typing import Any, Optional
 
 import pandas as pd
@@ -34,11 +36,15 @@ class ScenarioService:
             raise HTTPException(status_code=400, detail="Scenario analysis supports equities, ETFs, baskets, and themes.")
 
         win = window.strip().upper()
+        if win not in {"1Y","3Y","5Y"}:
+            raise HTTPException(400, "Choose 1Y, 3Y or 5Y.")
+        if any(k not in FACTOR_SPECS or not math.isfinite(v) for k,v in shocks.items()):
+            raise HTTPException(400, "Unsupported shock. Use hyg_return_pct for HYG price changes in percent.")
         range_str = "5y" if win == "5Y" else ("1y" if win == "1Y" else "3y")
 
         active_factor_keys = [k for k, v in shocks.items() if k in FACTOR_SPECS and v != 0]
         if not active_factor_keys:
-            active_factor_keys = ["equity_spy_pct", "treasury_10y_bps"]
+            raise HTTPException(400, "Enter at least one nonzero shock.")
 
         target_tickers = list(spec["tickers"])
         factor_syms = [FACTOR_SPECS[k]["symbol"] for k in active_factor_keys]
@@ -51,17 +57,17 @@ class ScenarioService:
         fetched = await asyncio.gather(*[_fetch(s) for s in all_syms])
         charts = {sym: ch for sym, ch in fetched if ch and ch.get("history")}
 
+        missing = [s for s in all_syms if s not in charts]
+        if missing:
+            raise HTTPException(422, "Missing histories: " + ", ".join(missing))
+        if any(charts[t].get("currency") != "USD" for t in target_tickers):
+            raise HTTPException(422, "Stress testing requires USD listings.")
         avail_target = [t for t in target_tickers if t in charts]
         if not avail_target:
             raise HTTPException(status_code=404, detail=f"No price history available for '{spec['id']}'.")
 
         def _to_series(ch: dict[str, Any]) -> pd.Series:
-            s = pd.Series(
-                [b.get("adj_close") or b["close"] for b in ch["history"]],
-                index=[b["date"] for b in ch["history"]],
-                dtype=float,
-            )
-            return s[~s.index.duplicated(keep="last")].sort_index()
+            return normalize_price_series(ch["history"]).series
 
         target_df = pd.DataFrame({t: _to_series(charts[t]) for t in avail_target}).dropna()
         if len(target_df) < 5:
@@ -98,6 +104,6 @@ class ScenarioService:
                 unit="%",
                 methodology="ols_factor_regression",
                 actual_observations=result.get("sample_size"),
-                freshness="live" if result.get("status") == "ok" else "unavailable",
+                freshness="unknown" if result.get("status") == "ok" else "unavailable",
             ),
         }
