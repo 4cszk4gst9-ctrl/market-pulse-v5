@@ -1,4 +1,4 @@
-"""SQLite persistence for instant mobile cold-start Market Pulse snapshots."""
+"""SQLite persistence for Market Pulse snapshots (`market_pulses` table) with atomic JSON fallback."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ except Exception:  # pragma: no cover - minimal serverless runtimes without libs
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class PulseStore:
@@ -29,7 +29,7 @@ class PulseStore:
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
-        self._json_fallback_path = f"{db_path}.json"
+        self._json_fallback_path = f"{db_path}.pulses.json"
         self._lock = threading.Lock()
         self._use_sqlite = HAS_SQLITE3
         if self._use_sqlite:
@@ -67,6 +67,16 @@ class PulseStore:
             finally:
                 conn.close()
 
+    def _load_json_history(self) -> list[dict[str, Any]]:
+        if not os.path.isfile(self._json_fallback_path):
+            return []
+        try:
+            with open(self._json_fallback_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
     def save_pulse(self, payload: dict[str, Any], fetched_at: Optional[float] = None) -> float:
         ts = fetched_at if fetched_at is not None else time.time()
         if not self._use_sqlite:
@@ -74,10 +84,12 @@ class PulseStore:
             if parent:
                 os.makedirs(parent, exist_ok=True)
             tmp_path = f"{self._json_fallback_path}.tmp"
-            record = {"schema_version": SCHEMA_VERSION, "fetched_at": ts, "payload": payload}
             with self._lock:
+                items = self._load_json_history()
+                items.append({"schema_version": SCHEMA_VERSION, "fetched_at": ts, "payload": payload})
+                items = sorted(items, key=lambda r: float(r.get("fetched_at", 0.0)))[-40:]
                 with open(tmp_path, "w", encoding="utf-8") as fh:
-                    json.dump(record, fh, separators=(",", ":"), ensure_ascii=False)
+                    json.dump(items, fh, separators=(",", ":"), ensure_ascii=False)
                 os.replace(tmp_path, self._json_fallback_path)
             return ts
 
@@ -92,12 +104,12 @@ class PulseStore:
                     """,
                     (SCHEMA_VERSION, ts, serialized),
                 )
-                # Keep only the most recent 20 snapshots to keep disk footprint tiny on Cloud Run
+                # Keep up to 40 snapshots (~7+ days of history for 5D mood delta)
                 conn.execute(
                     """
                     DELETE FROM market_pulses
                     WHERE id NOT IN (
-                        SELECT id FROM market_pulses ORDER BY fetched_at DESC, id DESC LIMIT 20
+                        SELECT id FROM market_pulses ORDER BY fetched_at DESC, id DESC LIMIT 40
                     )
                     """
                 )
@@ -109,16 +121,14 @@ class PulseStore:
     def get_latest_pulse(self) -> Optional[tuple[dict[str, Any], float]]:
         if not self._use_sqlite:
             with self._lock:
-                if not os.path.isfile(self._json_fallback_path):
+                items = [
+                    r for r in self._load_json_history()
+                    if r.get("schema_version") == SCHEMA_VERSION and isinstance(r.get("payload"), dict)
+                ]
+                if not items:
                     return None
-                try:
-                    with open(self._json_fallback_path, "r", encoding="utf-8") as fh:
-                        rec = json.load(fh)
-                    if rec.get("schema_version") != SCHEMA_VERSION or not isinstance(rec.get("payload"), dict):
-                        return None
-                    return rec["payload"], float(rec["fetched_at"])
-                except (OSError, ValueError, TypeError):
-                    return None
+                latest = items[-1]
+                return latest["payload"], float(latest["fetched_at"])
 
         with self._lock:
             conn = self._connect()
@@ -144,3 +154,50 @@ class PulseStore:
             return payload, float(row[1])
         except (ValueError, TypeError):
             return None
+
+    def get_mood_score_from_days_ago(self, days: int = 5, now: Optional[float] = None) -> Optional[int]:
+        """Find persisted market_mood.score closest to `days` ago (or oldest available >= 1h old)."""
+        ref_now = now if now is not None else time.time()
+        target_ts = ref_now - (days * 86400)
+        candidates: list[tuple[float, dict[str, Any]]] = []
+
+        if not self._use_sqlite:
+            with self._lock:
+                for rec in self._load_json_history():
+                    if rec.get("schema_version") == SCHEMA_VERSION and isinstance(rec.get("payload"), dict):
+                        candidates.append((float(rec.get("fetched_at", 0.0)), rec["payload"]))
+        else:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT payload_json, fetched_at
+                        FROM market_pulses
+                        WHERE schema_version = ?
+                        ORDER BY fetched_at DESC, id DESC
+                        LIMIT 40
+                        """,
+                        (SCHEMA_VERSION,),
+                    ).fetchall()
+                finally:
+                    conn.close()
+            for p_json, ts in rows:
+                try:
+                    p = json.loads(p_json)
+                    if isinstance(p, dict):
+                        candidates.append((float(ts), p))
+                except Exception:
+                    continue
+
+        # Filter to snapshots at least 1 hour older than ref_now with a valid score
+        older: list[tuple[float, int]] = []
+        for ts, p in candidates:
+            score = (p.get("market_mood") or {}).get("score")
+            if isinstance(score, (int, float)) and ts <= ref_now - 3600:
+                older.append((ts, int(score)))
+        if not older:
+            return None
+
+        best_ts, best_score = min(older, key=lambda item: abs(item[0] - target_ts))
+        return best_score

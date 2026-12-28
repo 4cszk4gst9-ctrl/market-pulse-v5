@@ -386,7 +386,12 @@ async def test_sqlite_cold_start_and_stale_while_revalidate(tmp_path):
     # Persist a snapshot aged 600s (> pulse_ttl_seconds=300, < pulse_stale_seconds)
     store.save_pulse(old_payload, fetched_at=time.time() - 600)
 
-    cfg = Settings(db_path=db_file, pulse_ttl_seconds=300, pulse_stale_seconds=86400)
+    cfg = Settings(
+        db_path=db_file,
+        pulse_ttl_seconds=300,
+        pulse_offhours_ttl_seconds=300,
+        pulse_stale_seconds=86400,
+    )
     md = FakeMarketDataProvider(cfg)
     mn = FakeMacroNewsProvider(cfg)
     app = create_app(cfg, market_data=md, macro_news=mn)

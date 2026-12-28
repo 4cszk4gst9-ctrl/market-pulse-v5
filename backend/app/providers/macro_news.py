@@ -1,24 +1,37 @@
-"""Zero-key macro feeds (US Treasury XML yields, BLS/FOMC/PCE catalysts), disambiguated RSS news, and optional FRED/SEC EDGAR."""
+"""Zero-key macro feeds (full 11-tenor US Treasury XML yield curve, Fiscal Data debt, Fed RSS, BLS/FOMC/PCE catalysts), disambiguated news, and optional Finnhub/FRED."""
 
 from __future__ import annotations
 
 import logging
 import re
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Optional
 from urllib.parse import quote_plus
 
+from ..cache import TTL_MACRO_DAILY, TieredCacheStore
 from ..config import Settings
 from .http_client import AsyncHTTPClient
 
 logger = logging.getLogger(__name__)
 
-# Official published Federal Reserve FOMC decision dates & BEA/BLS recurring schedules (2025-2027)
-# Used as structured fallback when live BLS/Fed pages are temporarily unreachable, always filtered to >= today.
+TREASURY_TENORS: list[tuple[str, str]] = [
+    ("1M", "BC_1MONTH"),
+    ("3M", "BC_3MONTH"),
+    ("6M", "BC_6MONTH"),
+    ("1Y", "BC_1YEAR"),
+    ("2Y", "BC_2YEAR"),
+    ("3Y", "BC_3YEAR"),
+    ("5Y", "BC_5YEAR"),
+    ("7Y", "BC_7YEAR"),
+    ("10Y", "BC_10YEAR"),
+    ("20Y", "BC_20YEAR"),
+    ("30Y", "BC_30YEAR"),
+]
+
+# Official published Federal Reserve FOMC decision dates & BEA/BLS recurring schedules (2026-2027)
 KNOWN_MACRO_SCHEDULE: list[dict[str, str]] = [
-    # 2026
     {"event": "CPI Inflation Report", "category": "CPI", "date": "2026-01-13", "source": "BLS Schedule"},
     {"event": "FOMC Rate Decision", "category": "FOMC", "date": "2026-01-28", "source": "Federal Reserve"},
     {"event": "PCE Price Index", "category": "PCE", "date": "2026-01-30", "source": "BEA Schedule"},
@@ -51,7 +64,6 @@ KNOWN_MACRO_SCHEDULE: list[dict[str, str]] = [
     {"event": "FOMC Rate Decision", "category": "FOMC", "date": "2026-12-09", "source": "Federal Reserve"},
     {"event": "CPI Inflation Report", "category": "CPI", "date": "2026-12-10", "source": "BLS Schedule"},
     {"event": "PCE Price Index", "category": "PCE", "date": "2026-12-23", "source": "BEA Schedule"},
-    # 2027
     {"event": "CPI Inflation Report", "category": "CPI", "date": "2027-01-13", "source": "BLS Schedule"},
     {"event": "FOMC Rate Decision", "category": "FOMC", "date": "2027-01-27", "source": "Federal Reserve"},
     {"event": "PCE Price Index", "category": "PCE", "date": "2027-01-29", "source": "BEA Schedule"},
@@ -72,8 +84,9 @@ KNOWN_MACRO_SCHEDULE: list[dict[str, str]] = [
 
 
 def _parse_treasury_xml(xml_text: str) -> list[dict[str, Any]]:
-    """Parse US Treasury daily par yield curve XML into sorted rows with US2Y and US10Y."""
+    """Parse US Treasury daily par yield curve XML into sorted rows with all 11 tenors."""
     rows: list[dict[str, Any]] = []
+    tag_to_tenor = {xml_tag: label for label, xml_tag in TREASURY_TENORS}
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -83,8 +96,7 @@ def _parse_treasury_xml(xml_text: str) -> list[dict[str, Any]]:
         if not entry.tag.endswith("properties"):
             continue
         date_str: Optional[str] = None
-        us2y: Optional[float] = None
-        us10y: Optional[float] = None
+        rates: dict[str, Optional[float]] = {label: None for label, _ in TREASURY_TENORS}
         for child in entry:
             tag = child.tag.split("}")[-1]
             text = (child.text or "").strip()
@@ -92,18 +104,20 @@ def _parse_treasury_xml(xml_text: str) -> list[dict[str, Any]]:
                 continue
             if tag == "NEW_DATE":
                 date_str = text[:10]
-            elif tag == "BC_2YEAR":
+            elif tag in tag_to_tenor:
                 try:
-                    us2y = float(text)
+                    rates[tag_to_tenor[tag]] = round(float(text), 3)
                 except ValueError:
                     pass
-            elif tag == "BC_10YEAR":
-                try:
-                    us10y = float(text)
-                except ValueError:
-                    pass
-        if date_str and (us2y is not None or us10y is not None):
-            rows.append({"date": date_str, "us2y": us2y, "us10y": us10y})
+        if date_str and (rates.get("2Y") is not None or rates.get("10Y") is not None):
+            rows.append(
+                {
+                    "date": date_str,
+                    "us2y": rates.get("2Y"),
+                    "us10y": rates.get("10Y"),
+                    "rates": rates,
+                }
+            )
 
     rows.sort(key=lambda r: r["date"])
     return rows
@@ -120,83 +134,116 @@ def _extract_company_tokens(company_name: str) -> list[str]:
 
 
 def _is_relevant_headline(title: str, symbol: str, company_name: str) -> bool:
-    """Disambiguate RSS headlines so short tickers (e.g. A, C, ON, IT) don't pull unrelated stories."""
     t_lower = title.lower()
     base_sym = symbol.split(".")[0].split("^")[-1].lower()
     tokens = _extract_company_tokens(company_name)
-
-    # Company name token match is always strong evidence
     for tok in tokens:
         if len(tok) >= 3 and re.search(rf"\b{re.escape(tok)}\b", t_lower):
             return True
-
-    # For longer/unambiguous tickers (3+ chars), ticker symbol in title is strong
     if len(base_sym) >= 3 and re.search(rf"\b{re.escape(base_sym)}\b", t_lower):
         return True
-
-    # For 1-2 char tickers, require explicit ticker marker like ($A, (A), NYSE:A) or financial term
     if len(base_sym) <= 2:
         if f"({base_sym})" in t_lower or f"${base_sym}" in t_lower or f":{base_sym}" in t_lower:
             return True
         return False
-
     return False
 
 
-class MacroNewsProvider:
-    """Fetches US Treasury XML yields, optional FRED series, BLS/FOMC/PCE catalysts, RSS news, and optional SEC filings."""
+def _closest_row_on_or_before(rows: list[dict[str, Any]], target_iso: str) -> Optional[dict[str, Any]]:
+    eligible = [r for r in rows if r["date"] <= target_iso]
+    if eligible:
+        return eligible[-1]
+    return rows[0] if rows else None
 
-    def __init__(self, http: AsyncHTTPClient, settings: Settings) -> None:
+
+class MacroNewsProvider:
+    """Fetches US Treasury full yield curve, Fiscal Data debt, Fed RSS, BLS/FOMC/PCE catalysts, and disambiguated news."""
+
+    def __init__(
+        self,
+        http: AsyncHTTPClient,
+        settings: Settings,
+        cache_store: Optional[TieredCacheStore] = None,
+    ) -> None:
         self.http = http
         self.settings = settings
+        self.cache_store = cache_store
 
-    async def fetch_treasury_yields(self) -> dict[str, Any]:
-        """Fetch US2Y, US10Y, and 2s10s spread from US Treasury XML (primary) or FRED (optional)."""
-        cache_key = "macro:treasury_yields"
-        cached = self.http.cache.get(cache_key)
-        if cached is not None:
-            return cached
+    async def fetch_full_yield_curve(self, *, force: bool = False) -> dict[str, Any]:
+        """Fetch full 11-tenor Par Yield Curve (1M..30Y) for Current, 1M Ago, and 1Y Ago from US Treasury XML."""
 
-        now = datetime.now(timezone.utc)
-        months_to_try = [now.strftime("%Y%m")]
-        prev_year = now.year - 1 if now.month == 1 else now.year
-        prev_month = 12 if now.month == 1 else now.month - 1
-        months_to_try.append(f"{prev_year:04d}{prev_month:02d}")
+        async def _live() -> dict[str, Any]:
+            now = datetime.now(timezone.utc)
+            years = [now.year, now.year - 1]
+            all_rows: list[dict[str, Any]] = []
+            for yr in years:
+                url = (
+                    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+                    f"pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value={yr}"
+                )
+                try:
+                    status, xml_text = await self.http.get_text(url, use_curl=False, timeout=12.0)
+                    if status == 200 and xml_text:
+                        all_rows.extend(_parse_treasury_xml(xml_text))
+                except Exception as exc:
+                    logger.debug("US Treasury full-year XML fetch failed for %s: %s", yr, exc)
 
-        rows: list[dict[str, Any]] = []
-        for ym in months_to_try:
-            url = (
-                "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
-                f"pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month={ym}"
-            )
-            try:
-                status, xml_text = await self.http.get_text(url, use_curl=False, timeout=10.0)
-                if status == 200 and xml_text:
-                    parsed = _parse_treasury_xml(xml_text)
-                    rows.extend(parsed)
-                    if len(rows) >= 2:
-                        break
-            except Exception as exc:
-                logger.debug("US Treasury XML fetch failed for %s: %s", ym, exc)
+            # Fallback to current + prior month XML if full-year query timed out
+            if not all_rows:
+                months_to_try = [now.strftime("%Y%m")]
+                prev_y = now.year - 1 if now.month == 1 else now.year
+                prev_m = 12 if now.month == 1 else now.month - 1
+                months_to_try.append(f"{prev_y:04d}{prev_m:02d}")
+                for ym in months_to_try:
+                    url = (
+                        "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+                        f"pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month={ym}"
+                    )
+                    try:
+                        status, xml_text = await self.http.get_text(url, use_curl=False, timeout=10.0)
+                        if status == 200 and xml_text:
+                            all_rows.extend(_parse_treasury_xml(xml_text))
+                    except Exception:
+                        pass
 
-        # Deduplicate & sort
-        dedup = {r["date"]: r for r in rows}
-        ordered = [dedup[d] for d in sorted(dedup.keys())]
+            dedup = {r["date"]: r for r in all_rows}
+            ordered = [dedup[d] for d in sorted(dedup.keys())]
+            tenors = [label for label, _ in TREASURY_TENORS]
 
-        if ordered:
+            if not ordered:
+                return {
+                    "tenors": tenors,
+                    "current": [None] * len(tenors),
+                    "one_month_ago": [None] * len(tenors),
+                    "one_year_ago": [None] * len(tenors),
+                    "as_of": None,
+                    "one_month_ago_date": None,
+                    "one_year_ago_date": None,
+                    "us2y": None,
+                    "us2y_change_bps": None,
+                    "us10y": None,
+                    "us10y_change_bps": None,
+                    "spread_2s10s_bps": None,
+                    "spread_2s10s_change_bps": None,
+                    "shape": "Unavailable",
+                    "source": "unavailable",
+                }
+
             latest = ordered[-1]
             prev = ordered[-2] if len(ordered) >= 2 else None
+            latest_dt = date.fromisoformat(latest["date"])
+            row_1m = _closest_row_on_or_before(ordered, (latest_dt - timedelta(days=30)).isoformat())
+            row_1y = _closest_row_on_or_before(ordered, (latest_dt - timedelta(days=365)).isoformat())
+
             us10y = latest.get("us10y")
             us2y = latest.get("us2y")
-            spread_bps = (
-                round((us10y - us2y) * 100.0, 1) if (us10y is not None and us2y is not None) else None
-            )
-            us10y_chg_bps = (
+            spread_bps = round((us10y - us2y) * 100.0, 1) if (us10y is not None and us2y is not None) else None
+            us10y_chg = (
                 round((us10y - prev["us10y"]) * 100.0, 1)
                 if (prev and us10y is not None and prev.get("us10y") is not None)
                 else None
             )
-            us2y_chg_bps = (
+            us2y_chg = (
                 round((us2y - prev["us2y"]) * 100.0, 1)
                 if (prev and us2y is not None and prev.get("us2y") is not None)
                 else None
@@ -206,31 +253,67 @@ class MacroNewsProvider:
                 if (prev and prev.get("us10y") is not None and prev.get("us2y") is not None)
                 else None
             )
-            spread_chg_bps = (
-                round(spread_bps - prev_spread, 1)
-                if (spread_bps is not None and prev_spread is not None)
-                else None
-            )
-            result = {
-                "us2y": us2y,
-                "us2y_change_bps": us2y_chg_bps,
-                "us10y": us10y,
-                "us10y_change_bps": us10y_chg_bps,
-                "spread_2s10s_bps": spread_bps,
-                "spread_2s10s_change_bps": spread_chg_bps,
+            spread_chg = round(spread_bps - prev_spread, 1) if (spread_bps is not None and prev_spread is not None) else None
+
+            if spread_bps is None:
+                shape = "Unavailable"
+            elif spread_bps < -5.0:
+                shape = "Inverted"
+            elif spread_bps <= 15.0:
+                shape = "Flat"
+            else:
+                shape = "Normal"
+
+            return {
+                "tenors": tenors,
+                "current": [latest["rates"].get(t) for t in tenors],
+                "one_month_ago": [row_1m["rates"].get(t) if row_1m else None for t in tenors],
+                "one_year_ago": [row_1y["rates"].get(t) if row_1y else None for t in tenors],
                 "as_of": latest["date"],
+                "one_month_ago_date": row_1m["date"] if row_1m else None,
+                "one_year_ago_date": row_1y["date"] if row_1y else None,
+                "us2y": us2y,
+                "us2y_change_bps": us2y_chg,
+                "us10y": us10y,
+                "us10y_change_bps": us10y_chg,
+                "spread_2s10s_bps": spread_bps,
+                "spread_2s10s_change_bps": spread_chg,
+                "shape": shape,
                 "source": "us_treasury_xml",
             }
-            self.http.cache.set(cache_key, result, 1800.0)
-            return result
 
-        # Optional FRED fallback
+        if self.cache_store is not None:
+            payload, cache_status, age_s = await self.cache_store.get_or_fetch(
+                "macro_series_cache",
+                "treasury:full_yield_curve",
+                ttl_seconds=TTL_MACRO_DAILY,
+                stale_seconds=86400 * 7,
+                fetcher=_live,
+                force=force,
+            )
+            return {**payload, "cache_status": cache_status, "age_seconds": age_s}
+
+        data = await _live()
+        return {**data, "cache_status": "live", "age_seconds": 0}
+
+    async def fetch_treasury_yields(self) -> dict[str, Any]:
+        """Fetch US2Y, US10Y, and 2s10s spread (backed by full yield curve cache + optional FRED fallback)."""
+        curve = await self.fetch_full_yield_curve()
+        if curve.get("us10y") is not None or curve.get("us2y") is not None:
+            return {
+                "us2y": curve.get("us2y"),
+                "us2y_change_bps": curve.get("us2y_change_bps"),
+                "us10y": curve.get("us10y"),
+                "us10y_change_bps": curve.get("us10y_change_bps"),
+                "spread_2s10s_bps": curve.get("spread_2s10s_bps"),
+                "spread_2s10s_change_bps": curve.get("spread_2s10s_change_bps"),
+                "as_of": curve.get("as_of"),
+                "source": curve.get("source", "us_treasury_xml"),
+            }
         if self.settings.fred_api_key:
             fred = await self._fetch_fred_yields()
             if fred:
-                self.http.cache.set(cache_key, fred, 1800.0)
                 return fred
-
         return {
             "us2y": None,
             "us2y_change_bps": None,
@@ -241,6 +324,67 @@ class MacroNewsProvider:
             "as_of": None,
             "source": "unavailable",
         }
+
+    async def fetch_fiscal_debt(self, *, force: bool = False) -> dict[str, Any]:
+        """Fetch daily U.S. Public Debt from Treasury Fiscal Data API (zero API key required)."""
+
+        async def _live() -> dict[str, Any]:
+            url = (
+                "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/"
+                "accounting/od/debt_to_penny?sort=-record_date&page[size]=30"
+            )
+            try:
+                status, data = await self.http.get_json(url, use_curl=False, timeout=10.0)
+                if status != 200 or not isinstance(data, dict):
+                    raise ValueError(f"HTTP {status}")
+                rows = data.get("data") or []
+                parsed: list[dict[str, Any]] = []
+                for r in reversed(rows):
+                    dt = str(r.get("record_date") or "").strip()
+                    val_s = str(r.get("tot_pub_debt_out_amt") or "").strip()
+                    if not dt or not val_s:
+                        continue
+                    try:
+                        val_num = float(val_s)
+                    except ValueError:
+                        continue
+                    parsed.append({"date": dt, "value": round(val_num / 1e12, 4), "raw_usd": val_num})
+                if not parsed:
+                    raise ValueError("Empty debt rows")
+                latest = parsed[-1]
+                prior = parsed[-2] if len(parsed) >= 2 else None
+                delta_b = round((latest["raw_usd"] - prior["raw_usd"]) / 1e9, 2) if prior else None
+                return {
+                    "total_public_debt": latest["raw_usd"],
+                    "total_public_debt_trillions": round(latest["raw_usd"] / 1e12, 3),
+                    "delta_billions": delta_b,
+                    "record_date": latest["date"],
+                    "history": [{"date": p["date"], "value": p["value"]} for p in parsed],
+                    "source": "treasury_fiscal_data",
+                }
+            except Exception as exc:
+                logger.debug("Fiscal Data Debt-to-Penny fetch failed: %s", exc)
+                return {
+                    "total_public_debt": None,
+                    "total_public_debt_trillions": None,
+                    "delta_billions": None,
+                    "record_date": None,
+                    "history": [],
+                    "source": "unavailable",
+                }
+
+        if self.cache_store is not None:
+            payload, cache_status, age_s = await self.cache_store.get_or_fetch(
+                "macro_series_cache",
+                "treasury:debt_to_penny",
+                ttl_seconds=TTL_MACRO_DAILY,
+                stale_seconds=86400 * 7,
+                fetcher=_live,
+                force=force,
+            )
+            return {**payload, "cache_status": cache_status, "age_seconds": age_s}
+
+        return await _live()
 
     async def _fetch_fred_yields(self) -> Optional[dict[str, Any]]:
         api_key = self.settings.fred_api_key
@@ -305,19 +449,17 @@ class MacroNewsProvider:
         if cached is not None:
             return cached
 
-        # Attempt live BLS CPI release page for the next CPI release date
         live_cpi_date = await self._fetch_bls_next_cpi_date(ref_today)
 
         upcoming: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
         if live_cpi_date:
-            delta = (live_cpi_date - ref_today).days
             upcoming.append(
                 {
                     "event": "CPI Inflation Report",
                     "category": "CPI",
                     "date": live_cpi_date.isoformat(),
-                    "days_until": delta,
+                    "days_until": (live_cpi_date - ref_today).days,
                     "source": "BLS Live Schedule",
                 }
             )
@@ -346,7 +488,6 @@ class MacroNewsProvider:
 
         upcoming.sort(key=lambda x: x["date"])
 
-        # Pick the next upcoming event of each category (FOMC, CPI, PCE), then sort chronologically
         selected: list[dict[str, Any]] = []
         picked_cats: set[str] = set()
         for item in upcoming:
@@ -356,8 +497,6 @@ class MacroNewsProvider:
                 picked_cats.add(cat)
             if len(picked_cats) == 3:
                 break
-
-        # Add 1 extra near-term catalyst if available (total up to 4)
         for item in upcoming:
             if item not in selected and len(selected) < 4:
                 selected.append(item)
@@ -366,19 +505,35 @@ class MacroNewsProvider:
         self.http.cache.set(cache_key, selected, 3600.0)
         return selected
 
+    def get_macro_events_in_range(self, start_date: str, end_date: str) -> list[dict[str, Any]]:
+        """Return FOMC and CPI catalyst dates falling inside [start_date, end_date] for chart event pins."""
+        events: list[dict[str, Any]] = []
+        for item in KNOWN_MACRO_SCHEDULE:
+            if item["category"] not in ("FOMC", "CPI"):
+                continue
+            if start_date <= item["date"] <= end_date:
+                events.append(
+                    {
+                        "date": item["date"],
+                        "category": item["category"],
+                        "label": item["category"],
+                        "title": item["event"],
+                        "source": item["source"],
+                    }
+                )
+        return events
+
     async def _fetch_bls_next_cpi_date(self, ref_today: date) -> Optional[date]:
-        """Try parsing the next Consumer Price Index release date from BLS schedule page."""
         url = "https://www.bls.gov/schedule/news_release/cpi.htm"
         try:
             status, html = await self.http.get_text(
                 url,
-                headers={"User-Agent": "MarketPulseV5/1.0 (+https://github.com/4cszk4gst9-ctrl/market-pulse-v5)"},
+                headers={"User-Agent": "MarketPulseV6/1.0 (+https://github.com/4cszk4gst9-ctrl/market-pulse-v5)"},
                 use_curl=False,
                 timeout=6.0,
             )
             if status != 200 or not html:
                 return None
-            # Match month day, year patterns like "January 13, 2027"
             matches = re.findall(
                 r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(202\d)\b",
                 html,
@@ -397,6 +552,64 @@ class MacroNewsProvider:
             logger.debug("BLS CPI schedule fetch failed: %s", exc)
         return None
 
+    async def fetch_fed_rss(self, limit: int = 12) -> list[dict[str, Any]]:
+        """Fetch official Federal Reserve press releases and speeches RSS feeds (zero-key)."""
+        urls = [
+            ("https://www.federalreserve.gov/feeds/press_monetary.xml", "Federal Reserve (FOMC)"),
+            ("https://www.federalreserve.gov/feeds/press_all.xml", "Federal Reserve"),
+            ("https://www.federalreserve.gov/feeds/speeches.xml", "Federal Reserve Speeches"),
+        ]
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for url, pub in urls:
+            rows = await self._parse_rss_feed(url, default_publisher=pub, source="fed_rss")
+            for r in rows:
+                norm = re.sub(r"\W+", "", r["title"].lower())[:80]
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    items.append(r)
+        items.sort(key=lambda x: x.get("published_at") or "", reverse=True)
+        return items[:limit]
+
+    async def fetch_finnhub_general_news(self, limit: int = 12) -> list[dict[str, Any]]:
+        """Optional Finnhub general market news when FINNHUB_API_KEY is configured."""
+        if not self.settings.finnhub_api_key:
+            return []
+        try:
+            status, data = await self.http.get_json(
+                "https://finnhub.io/api/v1/news",
+                params={"category": "general", "token": self.settings.finnhub_api_key},
+                use_curl=False,
+                timeout=8.0,
+            )
+            if status != 200 or not isinstance(data, list):
+                return []
+            out: list[dict[str, Any]] = []
+            for row in data[:limit]:
+                title = str(row.get("headline") or "").strip()
+                link = str(row.get("url") or "").strip()
+                if not title or not link:
+                    continue
+                ts = row.get("datetime")
+                iso = (
+                    datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+                    if isinstance(ts, (int, float))
+                    else None
+                )
+                out.append(
+                    {
+                        "title": title,
+                        "link": link,
+                        "publisher": str(row.get("source") or "Finnhub"),
+                        "published_at": iso,
+                        "source": "finnhub",
+                    }
+                )
+            return out
+        except Exception as exc:
+            logger.debug("Finnhub general news failed: %s", exc)
+            return []
+
     async def fetch_news(self, symbol: str, company_name: str, limit: int = 8) -> list[dict[str, Any]]:
         """Fetch disambiguated RSS headlines from Yahoo Finance RSS + Google News RSS."""
         sym = symbol.strip().upper()
@@ -408,7 +621,6 @@ class MacroNewsProvider:
         headlines: list[dict[str, Any]] = []
         seen_titles: set[str] = set()
 
-        # 1. Yahoo Finance ticker RSS (inherently ticker-targeted)
         yahoo_rss_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote_plus(sym)}&region=US&lang=en-US"
         yahoo_items = await self._parse_rss_feed(yahoo_rss_url, default_publisher="Yahoo Finance", source="yahoo_rss")
         for item in yahoo_items:
@@ -417,9 +629,13 @@ class MacroNewsProvider:
                 seen_titles.add(norm)
                 headlines.append(item)
 
-        # 2. Google News RSS with disambiguated query
         if len(headlines) < limit:
-            clean_name = re.sub(r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|N\.V\.|S\.A\.|Holdings?)\b", "", company_name, flags=re.I).strip()
+            clean_name = re.sub(
+                r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|N\.V\.|S\.A\.|Holdings?)\b",
+                "",
+                company_name,
+                flags=re.I,
+            ).strip()
             query_parts = []
             if clean_name and clean_name.upper() != sym:
                 query_parts.append(f'"{clean_name}"')
@@ -456,7 +672,6 @@ class MacroNewsProvider:
                 publisher = (src_el.text or "").strip() if src_el is not None and src_el.text else default_publisher
                 if not title or not link:
                     continue
-                # Strip trailing " - Publisher" from Google News titles if publisher matches
                 if publisher and title.endswith(f" - {publisher}"):
                     title = title[: -(len(publisher) + 3)].strip()
                 published_iso: Optional[str] = None
@@ -479,93 +694,11 @@ class MacroNewsProvider:
         return items
 
     async def fetch_sec_filings(self, symbol: str, limit: int = 6) -> list[dict[str, Any]]:
-        """Optional US SEC EDGAR 8-K and Form 4 filings when SEC_IDENTITY is configured."""
+        """Legacy helper preserved for compatibility; primary EDGAR access now lives in EdgarClient."""
         identity = self.settings.sec_identity
         if not identity:
             return []
         sym = symbol.strip().upper()
-        # Only query SEC EDGAR for plain US tickers (no international suffix, index ^, or futures =)
         if "." in sym or "^" in sym or "=" in sym or "-" in sym:
             return []
-
-        cache_key = f"sec:{sym}:{limit}"
-        cached = self.http.cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        headers = {"User-Agent": identity, "Accept": "application/json"}
-        cik = await self._lookup_sec_cik(sym, headers)
-        if not cik:
-            self.http.cache.set(cache_key, [], 1800.0)
-            return []
-
-        url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-        filings: list[dict[str, Any]] = []
-        try:
-            status, data = await self.http.get_json(url, headers=headers, use_curl=False, timeout=8.0)
-            if status != 200 or not isinstance(data, dict):
-                return []
-            recent = ((data.get("filings") or {}).get("recent")) or {}
-            forms = recent.get("form") or []
-            dates = recent.get("filingDate") or []
-            accessions = recent.get("accessionNumber") or []
-            primary_docs = recent.get("primaryDocument") or []
-            descriptions = recent.get("primaryDocDescription") or []
-            cik_num = str(int(cik))
-
-            for idx, form in enumerate(forms):
-                if form not in ("8-K", "4", "10-Q", "10-K"):
-                    continue
-                if form not in ("8-K", "4"):
-                    continue
-                acc = str(accessions[idx]) if idx < len(accessions) else ""
-                acc_no_dash = acc.replace("-", "")
-                doc = str(primary_docs[idx]) if idx < len(primary_docs) else ""
-                filing_date = str(dates[idx]) if idx < len(dates) else ""
-                desc = str(descriptions[idx]) if idx < len(descriptions) else form
-                link = (
-                    f"https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_no_dash}/{doc}"
-                    if (acc_no_dash and doc)
-                    else f"https://www.sec.gov/edgar/browse/?CIK={cik}"
-                )
-                filings.append(
-                    {
-                        "form": form,
-                        "filing_date": filing_date,
-                        "description": desc or f"SEC Form {form}",
-                        "link": link,
-                    }
-                )
-                if len(filings) >= limit:
-                    break
-        except Exception as exc:
-            logger.debug("SEC EDGAR filings fetch failed for %s: %s", sym, exc)
-
-        self.http.cache.set(cache_key, filings, 1800.0)
-        return filings
-
-    async def _lookup_sec_cik(self, symbol: str, headers: dict[str, str]) -> Optional[str]:
-        cache_key = "sec:company_tickers_map"
-        mapping = self.http.cache.get(cache_key)
-        if mapping is None:
-            try:
-                status, data = await self.http.get_json(
-                    "https://www.sec.gov/files/company_tickers.json",
-                    headers=headers,
-                    use_curl=False,
-                    timeout=10.0,
-                )
-                if status == 200 and isinstance(data, dict):
-                    mapping = {}
-                    for entry in data.values():
-                        t = str(entry.get("ticker") or "").upper()
-                        c = entry.get("cik_str")
-                        if t and c is not None:
-                            mapping[t] = f"{int(c):010d}"
-                    self.http.cache.set(cache_key, mapping, 86400.0)
-                else:
-                    return None
-            except Exception as exc:
-                logger.debug("SEC ticker map fetch failed: %s", exc)
-                return None
-        return mapping.get(symbol)
+        return []

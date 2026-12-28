@@ -1,11 +1,16 @@
 import type {
   CompareResponse,
+  EdgarCompanyResponse,
+  EdgarSearchResult,
+  FredSeriesDef,
+  MacroSnapshotResponse,
   PulseResponse,
   QuickMatchup,
   SearchResult,
   TearsheetResponse,
   ThemeDefinition,
   WatchlistQuote,
+  WireResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -63,6 +68,22 @@ export function fetchPulse(force = false): Promise<PulseResponse> {
   return requestJson(`/api/pulse${force ? "?force=true" : ""}`);
 }
 
+export function fetchMacro(force = false): Promise<MacroSnapshotResponse> {
+  return requestJson(`/api/macro${force ? "?force=true" : ""}`);
+}
+
+export function fetchWire(
+  category = "all",
+  tickers: string[] = [],
+  limit = 40,
+  force = false
+): Promise<WireResponse> {
+  const qs = new URLSearchParams({ category, limit: String(limit) });
+  if (tickers.length > 0) qs.set("tickers", tickers.join(","));
+  if (force) qs.set("force", "true");
+  return requestJson(`/api/wire?${qs.toString()}`);
+}
+
 export function searchGlobalEquities(query: string): Promise<{ query: string; results: SearchResult[] }> {
   return requestJson(`/api/search?q=${encodeURIComponent(query.trim())}&limit=12`);
 }
@@ -71,16 +92,47 @@ export function fetchTearsheet(symbol: string): Promise<TearsheetResponse> {
   return requestJson(`/api/tearsheet/${encodeURIComponent(symbol.trim().toUpperCase())}`);
 }
 
-export function fetchBatchQuotes(tickers: string[]): Promise<{ quotes: WatchlistQuote[] }> {
-  if (tickers.length === 0) return Promise.resolve({ quotes: [] });
-  return requestJson(`/api/quotes?tickers=${encodeURIComponent(tickers.join(","))}`);
+export function fetchEdgarCompany(symbol: string, force = false): Promise<EdgarCompanyResponse> {
+  return requestJson(
+    `/api/edgar/${encodeURIComponent(symbol.trim().toUpperCase())}${force ? "?force=true" : ""}`
+  );
 }
 
-export function fetchThemes(): Promise<{ themes: ThemeDefinition[]; quick_matchups: QuickMatchup[] }> {
+export function searchEdgarFilings(
+  query: string,
+  forms = "10-K,10-Q,8-K",
+  entity = ""
+): Promise<{ query: string; configured: boolean; status: string; degraded_reason?: string; results: EdgarSearchResult[] }> {
+  const qs = new URLSearchParams({ q: query.trim(), forms });
+  if (entity.trim()) qs.set("entity", entity.trim().toUpperCase());
+  return requestJson(`/api/edgar/search?${qs.toString()}`);
+}
+
+export function fetchBatchQuotes(
+  tickers: string[],
+  includeEarnings = false
+): Promise<{ quotes: WatchlistQuote[] }> {
+  if (tickers.length === 0) return Promise.resolve({ quotes: [] });
+  const qs = new URLSearchParams({ tickers: tickers.join(",") });
+  if (includeEarnings) qs.set("include_earnings", "true");
+  return requestJson(`/api/quotes?${qs.toString()}`);
+}
+
+export function fetchThemes(): Promise<{
+  themes: ThemeDefinition[];
+  fred_series: FredSeriesDef[];
+  quick_matchups: QuickMatchup[];
+}> {
   return requestJson("/api/themes");
 }
 
-export function fetchCompare(left: string, right: string, window: string): Promise<CompareResponse> {
-  const qs = new URLSearchParams({ left, right, window });
+export function fetchCompare(
+  left: string,
+  right: string,
+  window: string,
+  rebalance: "drift" | "monthly" = "drift",
+  fx: "local" | "usd" = "local"
+): Promise<CompareResponse> {
+  const qs = new URLSearchParams({ left, right, window, rebalance, fx });
   return requestJson(`/api/compare?${qs.toString()}`);
 }

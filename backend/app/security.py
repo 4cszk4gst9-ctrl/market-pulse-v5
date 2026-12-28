@@ -16,6 +16,7 @@ from fastapi import HTTPException, Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .config import Settings
+from .macro_series import resolve_fred_series
 from .themes import THEMES
 
 TICKER_RE = re.compile(r"^[A-Za-z0-9.\-^=]{1,15}$")
@@ -86,12 +87,24 @@ def validate_ticker(raw: str) -> str:
 
 
 def parse_target_spec(raw: str) -> dict:
-    """Parse and validate a Compare target: single ticker, THEME:<KEY>, or BASKET:T1,T2,..."""
+    """Parse and validate a Compare target: single ticker, THEME:<KEY>, FRED:<ID>[:level|:yoy|:chg], or BASKET:T1[:W1],T2[:W2],..."""
     spec = raw.strip()
     if not spec:
         raise HTTPException(status_code=400, detail="Target cannot be empty.")
 
     upper = spec.upper()
+    if upper.startswith("FRED:"):
+        fred_meta = resolve_fred_series(upper)
+        return {
+            "kind": "fred",
+            "id": fred_meta["compare_spec"],
+            "label": fred_meta["short_name"],
+            "full_name": fred_meta["name"],
+            "tickers": [],
+            "weights": {},
+            "fred_meta": fred_meta,
+        }
+
     if upper.startswith("THEME:"):
         theme_key = upper.split(":", 1)[1].strip()
         theme = THEMES.get(theme_key)
@@ -101,12 +114,15 @@ def parse_target_spec(raw: str) -> dict:
                 status_code=400,
                 detail=f"Unknown theme '{theme_key}'. Allowed themes: {allowed}",
             )
+        n = len(theme.tickers)
         return {
             "kind": "theme",
             "id": theme.id,
             "label": theme.short_name,
             "full_name": theme.name,
             "tickers": list(theme.tickers),
+            "weights": {t: round(1.0 / n, 6) for t in theme.tickers},
+            "is_weighted": False,
         }
 
     if upper.startswith("BASKET:"):
@@ -122,23 +138,65 @@ def parse_target_spec(raw: str) -> dict:
                 detail=f"Custom basket exceeds maximum of {MAX_BASKET_TICKERS} tickers.",
             )
         seen: list[str] = []
+        raw_weights: dict[str, Optional[float]] = {}
+        any_explicit_weight = False
         for item in raw_items:
-            sym = validate_ticker(item)
+            if ":" in item:
+                parts = item.split(":")
+                if len(parts) != 2:
+                    raise HTTPException(status_code=400, detail=f"Invalid weighted ticker entry '{item}'.")
+                sym = validate_ticker(parts[0])
+                try:
+                    w_val = float(parts[1])
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid weight '{parts[1]}' for '{sym}'.") from exc
+                if w_val <= 0 or w_val > 10000:
+                    raise HTTPException(status_code=400, detail=f"Weight for '{sym}' must be positive.")
+                any_explicit_weight = True
+            else:
+                sym = validate_ticker(item)
+                w_val = None
             if sym not in seen:
                 seen.append(sym)
+                raw_weights[sym] = w_val
+            elif w_val is not None:
+                raw_weights[sym] = (raw_weights[sym] or 0.0) + w_val
+
         if len(seen) > MAX_BASKET_TICKERS:
             raise HTTPException(
                 status_code=400,
                 detail=f"Custom basket exceeds maximum of {MAX_BASKET_TICKERS} tickers.",
             )
-        canonical = "BASKET:" + ",".join(seen)
-        label = f"Basket ({', '.join(seen[:3])}{'…' if len(seen) > 3 else ''})"
+
+        # Normalize weights cleanly to sum to 1.0
+        if any_explicit_weight:
+            specified_sum = sum(v for v in raw_weights.values() if v is not None)
+            unspecified = [t for t in seen if raw_weights[t] is None]
+            if unspecified:
+                # Assign equal share of remaining weight (or equal avg weight if specified >= 100)
+                rem = max(0.0, 100.0 - specified_sum)
+                fill = (rem / len(unspecified)) if rem > 0 else (specified_sum / max(1, len(seen) - len(unspecified)))
+                for t in unspecified:
+                    raw_weights[t] = fill
+            total_w = sum(float(raw_weights[t] or 0.0) for t in seen)
+            norm_weights = {t: float(raw_weights[t] or 0.0) / total_w for t in seen}
+            canonical = "BASKET:" + ",".join(f"{t}:{round(norm_weights[t] * 100, 1):g}" for t in seen)
+            label = f"Weighted ({', '.join(seen[:3])}{'…' if len(seen) > 3 else ''})"
+            full_name = f"Weighted Custom Basket ({len(seen)} holdings)"
+        else:
+            norm_weights = {t: 1.0 / len(seen) for t in seen}
+            canonical = "BASKET:" + ",".join(seen)
+            label = f"Basket ({', '.join(seen[:3])}{'…' if len(seen) > 3 else ''})"
+            full_name = f"Equal-Weight Basket ({len(seen)} holdings)"
+
         return {
             "kind": "basket",
             "id": canonical,
             "label": label,
-            "full_name": f"Custom Basket ({len(seen)} holdings)",
+            "full_name": full_name,
             "tickers": seen,
+            "weights": norm_weights,
+            "is_weighted": any_explicit_weight,
         }
 
     sym = validate_ticker(upper)
@@ -148,6 +206,8 @@ def parse_target_spec(raw: str) -> dict:
         "label": sym,
         "full_name": sym,
         "tickers": [sym],
+        "weights": {sym: 1.0},
+        "is_weighted": False,
     }
 
 
@@ -315,8 +375,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 self._apply_headers(resp)
                 return resp
 
-            # Optional PIN gate protects all /api/* except /api/auth/*
-            if self.pin_gate.enabled and not path.startswith("/api/auth/"):
+            # Optional PIN gate protects all /api/* except /api/auth/* and /api/internal/warm (token/localhost gated)
+            if self.pin_gate.enabled and not path.startswith("/api/auth/") and path != "/api/internal/warm":
                 if not self.pin_gate.is_authenticated(request):
                     resp = Response(
                         content=json.dumps({"detail": "PIN authentication required.", "pin_required": True}),

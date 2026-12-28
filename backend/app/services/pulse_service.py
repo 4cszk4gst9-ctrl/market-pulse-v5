@@ -1,4 +1,4 @@
-"""Market Pulse service: 9-tile Macro Tape, Market Mood, 30s Brief, 11 GICS Sectors, Global Markets, SQLite SWR."""
+"""Market Pulse v6 service: 9-tile Macro Tape (with 2Y sub-label), Breadth/Credit regime pills, 5D mood delta, 30s Brief, 11 GICS Sectors, Global Markets, SQLite SWR."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from ..cache import is_us_market_hours
 from ..config import Settings
 from ..db import PulseStore
 from ..providers.macro_news import MacroNewsProvider
@@ -47,8 +48,10 @@ def _fmt_bps(val: Optional[float]) -> str:
 def compute_market_mood(
     tape_by_id: dict[str, dict[str, Any]],
     sectors: list[dict[str, Any]],
+    *,
+    prior_5d_score: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Deterministically score Market Mood (Risk-On / Neutral / Mixed / Risk-Off) from live tape & sector breadth."""
+    """Deterministically score Market Mood (Risk-On / Neutral / Mixed / Risk-Off) + 5D delta."""
     score = 0.0
     drivers: list[str] = []
 
@@ -96,7 +99,6 @@ def compute_market_mood(
         else:
             drivers.append(f"Sector breadth was split ({green}/{len(valid_sectors)} higher)")
 
-    # Normalize score to 0..100 gauge
     gauge_value = int(max(5, min(95, round(50 + score * 10))))
     if score >= 1.5:
         label = "Risk-On"
@@ -108,11 +110,81 @@ def compute_market_mood(
         label = "Neutral / Mixed"
         tone = "neutral"
 
+    delta_5d = (gauge_value - prior_5d_score) if prior_5d_score is not None else None
+
     return {
         "label": label,
         "tone": tone,
         "score": gauge_value,
+        "delta_5d": delta_5d,
         "drivers": drivers[:3],
+    }
+
+
+def _compute_regime_indicators(charts: dict[str, Optional[dict[str, Any]]]) -> dict[str, Any]:
+    """Compute RSP/SPY Equal-Weight Breadth spread and HYG/LQD High-Yield Credit ratio."""
+    spy = charts.get("SPY") or {}
+    rsp = charts.get("RSP") or {}
+    hyg = charts.get("HYG") or {}
+    lqd = charts.get("LQD") or {}
+
+    spy_1d = spy.get("change_pct")
+    rsp_1d = rsp.get("change_pct")
+    spy_1m = (spy.get("returns") or {}).get("1M")
+    rsp_1m = (rsp.get("returns") or {}).get("1M")
+    breadth_1d = round(rsp_1d - spy_1d, 2) if (rsp_1d is not None and spy_1d is not None) else None
+    breadth_1m = round(rsp_1m - spy_1m, 2) if (rsp_1m is not None and spy_1m is not None) else None
+    if breadth_1d is None:
+        b_status = "Unavailable"
+    elif breadth_1d >= 0.2:
+        b_status = "Broadening"
+    elif breadth_1d <= -0.2:
+        b_status = "Mega-Cap Led"
+    else:
+        b_status = "Balanced"
+
+    hyg_1d = hyg.get("change_pct")
+    lqd_1d = lqd.get("change_pct")
+    hyg_1m = (hyg.get("returns") or {}).get("1M")
+    lqd_1m = (lqd.get("returns") or {}).get("1M")
+    credit_1d = round(hyg_1d - lqd_1d, 2) if (hyg_1d is not None and lqd_1d is not None) else None
+    credit_1m = round(hyg_1m - lqd_1m, 2) if (hyg_1m is not None and lqd_1m is not None) else None
+    credit_ratio = (
+        round(float(hyg["price"]) / float(lqd["price"]), 4)
+        if (hyg.get("price") and lqd.get("price") and float(lqd["price"]) > 0)
+        else None
+    )
+    if credit_1d is None:
+        c_status = "Unavailable"
+    elif credit_1d >= 0.15:
+        c_status = "Risk-Seeking"
+    elif credit_1d <= -0.15:
+        c_status = "Flight to Quality"
+    else:
+        c_status = "Steady"
+
+    return {
+        "breadth_rsp_spy": {
+            "label": "Breadth (RSP/SPY)",
+            "left": "RSP",
+            "right": "SPY",
+            "spread_1d_pct": breadth_1d,
+            "spread_1m_pct": breadth_1m,
+            "status": b_status,
+            "as_of": rsp.get("as_of") or spy.get("as_of"),
+            "source": rsp.get("source") or "unavailable",
+        },
+        "credit_hyg_lqd": {
+            "label": "Credit (HYG/LQD)",
+            "left": "HYG",
+            "right": "LQD",
+            "ratio": credit_ratio,
+            "spread_1d_pct": credit_1d,
+            "spread_1m_pct": credit_1m,
+            "status": c_status,
+            "as_of": hyg.get("as_of") or lqd.get("as_of"),
+            "source": hyg.get("source") or "unavailable",
+        },
     }
 
 
@@ -131,7 +203,6 @@ def build_deterministic_summary(
     iwm = tape_by_id.get("IWM", {})
     vix = tape_by_id.get("^VIX", {})
 
-    # Bullet 1: US Equities & Volatility
     eq_parts = []
     if spy.get("change_pct") is not None:
         eq_parts.append(f"SPY {_fmt_pct(spy['change_pct'])}")
@@ -145,9 +216,9 @@ def build_deterministic_summary(
     else:
         bullets.append(f"US equity benchmark tape is currently unavailable; {vix_str}.")
 
-    # Bullet 2: Rates, Dollar & Commodities
     us10y_val = yields.get("us10y")
     us10y_chg = yields.get("us10y_change_bps")
+    us2y_val = yields.get("us2y")
     spread_val = yields.get("spread_2s10s_bps")
     wti = tape_by_id.get("CL=F", {})
     gold = tape_by_id.get("GC=F", {})
@@ -159,6 +230,8 @@ def build_deterministic_summary(
         rate_bits.append(f"US 10Y at {us10y_val:.2f}%{chg_txt}")
     else:
         rate_bits.append("US 10Y yield unavailable")
+    if us2y_val is not None:
+        rate_bits.append(f"US 2Y at {us2y_val:.2f}%")
     if spread_val is not None:
         rate_bits.append(f"2s10s curve at {spread_val:+.1f} bps")
     if dxy.get("change_pct") is not None:
@@ -169,7 +242,6 @@ def build_deterministic_summary(
         rate_bits.append(f"Gold {_fmt_pct(gold['change_pct'])}")
     bullets.append("Cross-asset macro moved with " + ", ".join(rate_bits) + ".")
 
-    # Bullet 3: Sector leadership & Global dispersion
     valid_sec = [s for s in sectors if s.get("change_pct") is not None]
     valid_glob = [g for g in globals_row if g.get("change_pct") is not None]
     if valid_sec:
@@ -190,7 +262,6 @@ def build_deterministic_summary(
             f"with {lag['name']} ({lag['symbol']} {_fmt_pct(lag['change_pct'])}) at the bottom.{glob_snippet}"
         )
 
-    # Bullet 4: Next macro catalyst
     if catalysts:
         nxt = catalysts[0]
         days = nxt.get("days_until")
@@ -203,7 +274,7 @@ def build_deterministic_summary(
 
 
 class PulseService:
-    """Orchestrates Market Pulse generation with SQLite cold-start, SWR background refresh, and asyncio.Lock coalescing."""
+    """Orchestrates Market Pulse generation with tiered market/off-hours TTLs, SQLite SWR, and request coalescing."""
 
     def __init__(
         self,
@@ -219,15 +290,20 @@ class PulseService:
         self._refresh_lock = asyncio.Lock()
         self._bg_task: Optional[asyncio.Task[Any]] = None
 
+    def _effective_ttl(self) -> int:
+        if is_us_market_hours():
+            return self.settings.pulse_ttl_seconds
+        return self.settings.pulse_offhours_ttl_seconds
+
     async def get_pulse(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        """Serve cached SQLite snapshot immediately on cold start and trigger coalesced SWR refresh when stale."""
         now = time.time()
+        ttl = self._effective_ttl()
         if not force_refresh:
             cached = self.store.get_latest_pulse()
             if cached is not None:
                 payload, fetched_at = cached
                 age = max(0.0, now - fetched_at)
-                if age <= self.settings.pulse_ttl_seconds:
+                if age <= ttl:
                     out = dict(payload)
                     out["cache_status"] = "fresh"
                     out["age_seconds"] = int(age)
@@ -257,7 +333,6 @@ class PulseService:
             logger.warning("Background Market Pulse refresh failed: %s", exc)
 
     async def refresh_pulse(self) -> dict[str, Any]:
-        """Coalesced live fetch of all Market Pulse data, persisted to SQLite."""
         async with self._refresh_lock:
             payload = await self._build_live_pulse()
             self.store.save_pulse(payload)
@@ -268,12 +343,13 @@ class PulseService:
     async def _build_live_pulse(self) -> dict[str, Any]:
         quote_symbols = [
             "SPY", "QQQ", "IWM", "^TNX", "^VIX", "CL=F", "GC=F", "DX-Y.NYB",
+            "RSP", "HYG", "LQD",
             *[s["symbol"] for s in US_GICS_SECTORS],
             *[g["symbol"] for g in GLOBAL_MARKETS],
         ]
 
         async def _fetch_one(sym: str) -> tuple[str, Optional[dict[str, Any]]]:
-            chart = await self.market_data.fetch_chart(sym, range_str="1mo", interval="1d", ttl_seconds=180.0)
+            chart = await self.market_data.fetch_chart(sym, range_str="2mo", interval="1d", ttl_seconds=180.0)
             return sym, chart
 
         quote_tasks = [_fetch_one(sym) for sym in quote_symbols]
@@ -284,9 +360,10 @@ class PulseService:
         )
         charts: dict[str, Optional[dict[str, Any]]] = dict(results)
 
-        # Fallback US10Y from Yahoo ^TNX if Treasury XML unavailable
         us10y_val = yields.get("us10y")
         us10y_chg_bps = yields.get("us10y_change_bps")
+        us2y_val = yields.get("us2y")
+        us2y_chg_bps = yields.get("us2y_change_bps")
         us10y_source = yields.get("source", "unavailable")
         if us10y_val is None and charts.get("^TNX") and charts["^TNX"].get("price") is not None:
             tnx = charts["^TNX"]
@@ -313,8 +390,13 @@ class PulseService:
                     "change": us10y_chg_bps,
                     "change_pct": None,
                     "display_change": _fmt_bps(us10y_chg_bps) if us10y_chg_bps is not None else "—",
+                    "us2y": us2y_val,
+                    "us2y_change_bps": us2y_chg_bps,
+                    "sub_label": f"2Y {us2y_val:.2f}%" if us2y_val is not None else None,
                     "currency_symbol": "",
                     "clickable": True,
+                    "action": "macro_drawer",
+                    "as_of": yields.get("as_of"),
                     "source": us10y_source,
                 }
             elif tid == "2S10S":
@@ -331,8 +413,13 @@ class PulseService:
                     "change": spread_chg,
                     "change_pct": None,
                     "display_change": _fmt_bps(spread_chg) if spread_chg is not None else "—",
+                    "us2y": us2y_val,
+                    "us2y_change_bps": us2y_chg_bps,
+                    "sub_label": f"2Y {us2y_val:.2f}%" if us2y_val is not None else None,
                     "currency_symbol": "",
-                    "clickable": False,
+                    "clickable": True,
+                    "action": "macro_drawer",
+                    "as_of": yields.get("as_of"),
                     "source": yields.get("source", "unavailable"),
                 }
             else:
@@ -356,8 +443,11 @@ class PulseService:
                     "change": chg,
                     "change_pct": chg_pct,
                     "display_change": _fmt_pct(chg_pct) if chg_pct is not None else "—",
+                    "sub_label": None,
                     "currency_symbol": curr_sym if spec["unit"] != "index" else "",
                     "clickable": True,
+                    "action": "tearsheet",
+                    "as_of": chart.get("as_of") if chart else None,
                     "source": chart.get("source", "unavailable") if chart else "unavailable",
                 }
             macro_tape.append(tile)
@@ -376,6 +466,7 @@ class PulseService:
                     "change_pct": chart.get("change_pct") if chart else None,
                     "return_1w": (chart.get("returns") or {}).get("1W") if chart else None,
                     "return_1m": (chart.get("returns") or {}).get("1M") if chart else None,
+                    "as_of": chart.get("as_of") if chart else None,
                     "source": chart.get("source", "unavailable") if chart else "unavailable",
                 }
             )
@@ -394,11 +485,14 @@ class PulseService:
                     "change_pct": chart.get("change_pct") if chart else None,
                     "return_1w": (chart.get("returns") or {}).get("1W") if chart else None,
                     "return_1m": (chart.get("returns") or {}).get("1M") if chart else None,
+                    "as_of": chart.get("as_of") if chart else None,
                     "source": chart.get("source", "unavailable") if chart else "unavailable",
                 }
             )
 
-        mood = compute_market_mood(tape_by_id, sectors)
+        prior_5d = self.store.get_mood_score_from_days_ago(days=5)
+        mood = compute_market_mood(tape_by_id, sectors, prior_5d_score=prior_5d)
+        regime = _compute_regime_indicators(charts)
         deterministic_bullets = build_deterministic_summary(
             tape_by_id, sectors, global_markets, yields, catalysts
         )
@@ -406,9 +500,13 @@ class PulseService:
             deterministic_bullets, mood, tape_by_id, sectors, global_markets, yields, catalysts
         )
 
+        now_iso = datetime.now(timezone.utc).isoformat()
         return {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": now_iso,
+            "as_of": now_iso,
+            "source": "multi_source_live",
             "macro_tape": macro_tape,
+            "regime_indicators": regime,
             "market_mood": mood,
             "market_in_30_seconds": {
                 "bullets": summary_bullets,
@@ -431,7 +529,6 @@ class PulseService:
         yields: dict[str, Any],
         catalysts: list[dict[str, Any]],
     ) -> tuple[list[str], str]:
-        """Optional grounded summary rewrite via google-genai Interactions API (`gemini-helium`), with automatic fallback."""
         api_key = self.settings.gemini_api_key
         if not api_key:
             return fallback_bullets, "deterministic"
